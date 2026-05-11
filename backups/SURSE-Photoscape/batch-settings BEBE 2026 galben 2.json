@@ -1,0 +1,180 @@
+{
+  "color": {
+    "Color": {
+      "autoColor": 3,
+      "autoContrast": 3,
+      "autoLevel": 3,
+      "blue": -100,
+      "brightness": 0,
+      "burn": 100,
+      "bw/blackAmount": 0,
+      "bw/whiteAmount": -100,
+      "clarity": 0,
+      "colorFilter": "",
+      "contrast": 100,
+      "dodge": 0,
+      "exposure": 100,
+      "gamma": 100,
+      "green": -100,
+      "hdr": true,
+      "hdr/drago": 100,
+      "hdr/ldrtonemap": 38,
+      "highlight": 0,
+      "hue": 0,
+      "magiccolor": false,
+      "magiccolor/amountBrt": 100,
+      "magiccolor/amountDrk": 0,
+      "multiply": 0,
+      "negative": false,
+      "overlay": 100,
+      "red": -100,
+      "saturation": 100,
+      "screen": 100,
+      "shadow": 0,
+      "skintones": true,
+      "temperature": 3000,
+      "tint": 100,
+      "vibrance": 0,
+      "vivid": 0
+    },
+    "enabled": true
+  },
+  "crop": {
+    "bottom": 0,
+    "enabled": true,
+    "left": 0,
+    "right": 0,
+    "top": 0
+  },
+  "curve": {
+    "enabled": false,
+    "parameters": {
+      "amount": 100.0,
+      "curve": {
+        "c": [
+          "0,0,219,46,255,255",
+          "0,0,105,153,255,255",
+          "0,0,187,98,255,255",
+          "0,0,236,35,255,255"
+        ],
+        "n": 4
+      }
+    }
+  },
+  "decoration": {
+    "enabled": false
+  },
+  "film": [
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    }
+  ],
+  "filter": {
+    "Bloom": {
+      "amount": 0
+    },
+    "Blur": {
+      "amount": 0
+    },
+    "DenoiseColor": {
+      "amount": 0
+    },
+    "DenoiseLuminance": {
+      "amount": 0
+    },
+    "FilmGrain": {
+      "amount": 6
+    },
+    "Sharpen": {
+      "amount": 0
+    },
+    "Vignette": {
+      "amount": 0
+    },
+    "enabled": false
+  },
+  "light": [
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    }
+  ],
+  "object": [],
+  "resize": {
+    "axis": "original",
+    "height": 800,
+    "interpolation": "",
+    "longer": 640,
+    "noenlargement": false,
+    "ratio": 100,
+    "shorter": 640,
+    "size": "1280,1280",
+    "width": 1280
+  },
+  "version": 2
+}

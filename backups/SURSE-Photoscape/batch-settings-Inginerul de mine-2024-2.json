@@ -1,0 +1,211 @@
+{
+  "color": {
+    "Color": {
+      "autoColor": 3,
+      "autoContrast": 3,
+      "autoLevel": 3,
+      "blue": 0,
+      "brightness": 0,
+      "burn": 50,
+      "bw/blackAmount": 100,
+      "bw/whiteAmount": -100,
+      "clarity": 100,
+      "colorFilter": "GrayScale",
+      "contrast": 100,
+      "dodge": 51,
+      "exposure": 100,
+      "gamma": 100,
+      "green": 0,
+      "hdr": true,
+      "hdr/drago": 100,
+      "hdr/ldrtonemap": 100,
+      "highlight": 100,
+      "hue": 0,
+      "magiccolor": true,
+      "magiccolor/amountBrt": 100,
+      "magiccolor/amountDrk": 100,
+      "multiply": 100,
+      "negative": false,
+      "overlay": 100,
+      "red": 0,
+      "saturation": 100,
+      "screen": 100,
+      "shadow": 100,
+      "skintones": true,
+      "temperature": 15000,
+      "tint": 100,
+      "vibrance": 100,
+      "vivid": 50
+    },
+    "enabled": true
+  },
+  "crop": {
+    "bottom": 0,
+    "enabled": true,
+    "left": 0,
+    "right": 0,
+    "top": 0
+  },
+  "curve": {
+    "enabled": false,
+    "parameters": {
+      "amount": 100.0,
+      "curve": {
+        "c": [
+          "0,0,26,40,244,108,245,187,255,255",
+          "0,0,255,255",
+          "0,0,255,255",
+          "0,0,255,255"
+        ],
+        "n": 4
+      }
+    }
+  },
+  "decoration": {
+    "enabled": false
+  },
+  "film": [
+    {
+      "action": "Film",
+      "actionName": "Duotone > Delamere",
+      "enabled": true,
+      "parameters": {
+        "mode": "Duotone",
+        "path": ":/res/curves/pro/1RF-Delamere.acv",
+        "strength": 1.0,
+        "title": "Delamere"
+      }
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    }
+  ],
+  "filter": {
+    "Bloom": {
+      "amount": 0
+    },
+    "Blur": {
+      "amount": 0
+    },
+    "DenoiseColor": {
+      "amount": 100
+    },
+    "DenoiseLuminance": {
+      "amount": 100
+    },
+    "FilmGrain": {
+      "amount": 0
+    },
+    "Sharpen": {
+      "amount": 0
+    },
+    "Vignette": {
+      "amount": 0
+    },
+    "enabled": false
+  },
+  "light": [
+    {
+      "action": "Bokeh",
+      "actionName": "Bokeh > 016",
+      "enabled": false,
+      "parameters": {
+        "angle": 0.0,
+        "aspectratio": 100.0,
+        "brightness": 0.0,
+        "controlparameters": {
+          "color": "color000",
+          "color0": "color000",
+          "color1": "color100",
+          "color2": "color200",
+          "shape000": ":/res/filter/bshape/free/bshape_t-001-circle.png",
+          "shape001": ":/res/filter/bshape/free/bshape-001-circle-001.png",
+          "shape002": ":/res/filter/bshape/free/bshape-001-circle-002.png",
+          "shape003": ":/res/filter/bshape/free/bshape-001-circle-003.png"
+        },
+        "edgeglare": 100,
+        "mode": "Bokeh",
+        "name": "016",
+        "path": ":/res/filter/bokeh/free/bokeh_01-016.len",
+        "pointparameters": {
+          "centerpos": "0.499732,0.5",
+          "headerpos": "0.250134,0.25"
+        },
+        "scale": 100.0,
+        "seed": 743621241,
+        "tint": false,
+        "tintcolor": "4294967295"
+      }
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    },
+    {
+      "action": "",
+      "actionName": "",
+      "enabled": false,
+      "parameters": {}
+    }
+  ],
+  "object": [],
+  "resize": {
+    "axis": "original",
+    "height": 800,
+    "interpolation": "",
+    "longer": 640,
+    "noenlargement": false,
+    "ratio": 100,
+    "shorter": 640,
+    "size": "1280,1280",
+    "width": 1280
+  },
+  "version": 2
+}
