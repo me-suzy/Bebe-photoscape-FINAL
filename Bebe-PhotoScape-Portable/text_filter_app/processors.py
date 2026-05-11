@@ -992,4 +992,194 @@ def _register_photoscape_filters() -> None:
         }
 
 
+# ============================================================
+# Template-uri Linie din original_scripts/new
+# ============================================================
+LINE_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "original_scripts" / "new"
+LINE_SCRIPT_FILES = [
+    "OCR convert to text API ClaudeAI 3.py",
+    "OCR convert to text API ClaudeAI 2.py",
+    "OCR convert to text API ClaudeAI.py",
+    "Improved_Remove_Shadows_And_Red_Lines ALL IMAGES.py",
+    "Improved_Remove_Shadows_And_Red_Lines.py",
+    "Improved_Remove_Shadows_And_Red_Lines 2.py",
+    "Perfect Remove red lines FULL (fara crop).py",
+    "Perfect 3 Remove shadow.py",
+    "PERFECT FINAL Remove shadow + Remove red line.py",
+]
+
+
+def _line_soft_ocr_page(img: np.ndarray, strength: int = 1) -> np.ndarray:
+    """Curatare locala inspirata de scripturile OCR, fara apel API."""
+    gray = to_gray(img)
+    norm = _multi_sigma_normalize(gray, sigmas=(18, 45, 90))
+    norm = cv2.medianBlur(norm, 3)
+
+    block = 35 if strength >= 2 else 31
+    c_value = 11 if strength >= 2 else 9
+    text_mask = cv2.adaptiveThreshold(
+        norm,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        block,
+        c_value,
+    )
+    text_mask = _filter_text_components(text_mask, min_area=4)
+    if strength >= 2:
+        text_mask = cv2.dilate(
+            text_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2)),
+            iterations=1,
+        )
+
+    black_point = 118 if strength >= 2 else 105
+    paper = levels_like_photoshop(norm, black_point, 245)
+    paper = np.clip(paper.astype(np.float32) * (1.06 if strength >= 2 else 1.03), 0, 255)
+    alpha = cv2.GaussianBlur(text_mask, (3, 3), 0.45).astype(np.float32) / 255.0
+    text_value = 5 if strength >= 2 else 18
+    out = paper * (1.0 - alpha) + text_value * alpha
+    out = np.clip(out, 0, 255).astype(np.uint8)
+    out[out > 246] = 255
+    return out
+
+
+def _line_antialias_levels(img: np.ndarray) -> np.ndarray:
+    """Inchide textul gri, dar pastreaza margini anti-aliased."""
+    gray = to_gray(img)
+    norm = normalize_paper(gray, sigma=30)
+    norm = cv2.medianBlur(norm, 3)
+    f = norm.astype(np.float32)
+    f = np.clip((f - 72) / max(1, 242 - 72), 0, 1)
+    leveled = np.power(f, 1.0 / 0.62) * 255
+    leveled = np.clip(leveled, 0, 255).astype(np.uint8)
+    blur = cv2.GaussianBlur(leveled, (0, 0), 1.1)
+    sharp = cv2.addWeighted(leveled, 1.35, blur, -0.35, 0)
+    sharp[sharp > 248] = 255
+    return sharp
+
+
+def _line_context_underline_mask(
+    gray: np.ndarray,
+    low: int = 150,
+    high: int = 220,
+    bg_thresh: int = 220,
+    check_dist: int = 3,
+) -> np.ndarray:
+    candidate = (gray >= low) & (gray <= high)
+    above_mean = np.zeros_like(gray, dtype=np.float32)
+    below_mean = np.zeros_like(gray, dtype=np.float32)
+    for dist in range(1, check_dist + 1):
+        above_mean += np.roll(gray, dist, axis=0).astype(np.float32)
+        below_mean += np.roll(gray, -dist, axis=0).astype(np.float32)
+    above_mean /= check_dist
+    below_mean /= check_dist
+    mask = candidate & (above_mean > bg_thresh) & (below_mean > bg_thresh)
+    mask[:check_dist, :] = False
+    mask[-check_dist:, :] = False
+    mask_u8 = mask.astype(np.uint8) * 255
+    mask_u8 = cv2.morphologyEx(
+        mask_u8,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (28, 1)),
+    )
+    return cv2.dilate(
+        mask_u8,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)),
+        iterations=1,
+    )
+
+
+def _line_context_processor(img: np.ndarray) -> np.ndarray:
+    bgr = to_bgr(img)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    mask = _line_context_underline_mask(gray)
+    if np.any(mask > 0):
+        bgr = cv2.inpaint(bgr, mask, 3, cv2.INPAINT_TELEA)
+    clean_gray = normalize_paper(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), sigma=25)
+    clean_gray = cv2.GaussianBlur(clean_gray, (3, 3), 0)
+    return cv2.adaptiveThreshold(
+        clean_gray,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        25,
+        12,
+    )
+
+
+def _line_photoscape_local(img: np.ndarray) -> np.ndarray:
+    bgr = to_bgr(img)
+    lines_mask = _detect_colored_lines_multi(bgr)
+    if np.any(lines_mask > 0):
+        bgr = _remove_lines_preserve_text(bgr, lines_mask)
+    bgr = _photoscape_settings(bgr)
+    return _bold_and_sharp(bgr)
+
+
+def _line_all_images_strong(img: np.ndarray) -> np.ndarray:
+    bgr = _line_photoscape_local(img)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    soft = levels_like_photoshop(gray, 48, 244)
+    soft = cv2.GaussianBlur(soft, (3, 3), 0)
+    return cv2.adaptiveThreshold(
+        soft,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        31,
+        10,
+    )
+
+
+def _make_line_processor(idx: int):
+    def _processor(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+        if idx == 1:
+            return _line_soft_ocr_page(img, strength=2)
+        if idx == 2:
+            return _line_antialias_levels(img)
+        if idx == 3:
+            return _line_photoscape_local(img)
+        if idx == 4:
+            return _line_all_images_strong(img)
+        if idx == 5:
+            return proc_red_inpaint_shadow(img, filepath)
+        if idx == 6:
+            return _line_context_processor(img)
+        if idx == 7:
+            return proc_red_lines_only(img, filepath)
+        if idx == 8:
+            return proc_shadow_only(img, filepath)
+        return proc_shadow_red_auto(img, filepath)
+
+    return _processor
+
+
+def _register_line_filters() -> None:
+    if not LINE_SCRIPTS_DIR.is_dir():
+        return
+    for idx, script_name in enumerate(LINE_SCRIPT_FILES, 1):
+        script_path = LINE_SCRIPTS_DIR / script_name
+        if not script_path.is_file():
+            continue
+        fid = f"linie_model_{idx:02d}"
+        PHOTOSCAPE_FILTER_IDS.append(fid)
+        FILTERS[fid] = {
+            "label": f"Linie {idx}",
+            "desc": (
+                f"Template Linie: {script_path.stem}\n"
+                f"Fisier: {script_path.name}\n"
+                "Varianta locala pentru preview/salvare in aplicatie."
+            ),
+            "fn": _make_line_processor(idx),
+            "make_pdf": True,
+            "jpeg_quality": 90,
+            "group": "Linii",
+            "is_photoscape": True,
+            "source_path": str(script_path),
+            "source_name": script_path.stem,
+        }
+
+
 _register_photoscape_filters()
+_register_line_filters()

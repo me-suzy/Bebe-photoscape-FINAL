@@ -15,6 +15,7 @@ import io
 import json
 import sys
 import traceback
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -22,7 +23,7 @@ import cv2
 import numpy as np
 from PIL import Image
 from PyQt5.QtCore import (
-    QDir, QObject, QRunnable, QSize, Qt, QThreadPool, pyqtSignal, pyqtSlot,
+    QDir, QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, pyqtSignal, pyqtSlot,
 )
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
@@ -184,6 +185,47 @@ def _apply_bg_color_to_array(img: np.ndarray, bg_color: tuple) -> np.ndarray:
     return bgr
 
 
+def _template_log_text(
+    spec: dict,
+    filter_id: str,
+    output_dir: Path,
+    mode: str,
+    bg_color: tuple,
+    files_total: int = 0,
+    files_saved: int = 0,
+    current_file: Optional[Path] = None,
+    output_file: Optional[Path] = None,
+    pdf_path: Optional[Path] = None,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+) -> str:
+    template_name = spec.get("source_name") or spec.get("label") or filter_id
+    lines = [
+        "Bebe Text Filter - log salvare",
+        f"Data: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Template folosit: {template_name}",
+        f"Buton/label: {spec.get('label', '')}",
+        f"ID filtru: {filter_id}",
+        f"Mod salvare: {mode}",
+        f"Folder output: {output_dir}",
+        f"Calitate JPG: {jpeg_quality}",
+        f"Fundal BGR: {bg_color}",
+    ]
+    if spec.get("source_path"):
+        lines.append(f"Fisier template: {spec['source_path']}")
+    if current_file is not None:
+        lines.append(f"Imagine sursa: {current_file}")
+    if output_file is not None:
+        lines.append(f"Imagine salvata: {output_file}")
+    if files_total:
+        lines.append(f"Imagini gasite: {files_total}")
+        lines.append(f"Imagini salvate: {files_saved}")
+    if pdf_path is not None:
+        lines.append(f"PDF: {pdf_path}")
+    else:
+        lines.append("PDF: nu a fost generat pentru aceasta salvare")
+    return "\n".join(lines) + "\n"
+
+
 class BatchSaveWorker(QRunnable):
     def __init__(self, files: list[Path], output_dir: Path, filter_id: str,
                  bg_color: tuple = (255, 255, 255)):
@@ -203,6 +245,7 @@ class BatchSaveWorker(QRunnable):
 
             self.output_dir.mkdir(parents=True, exist_ok=True)
             jpg_paths: list[Path] = []
+            pdf_path: Optional[Path] = None
 
             total = len(self.files)
             for i, f in enumerate(self.files, 1):
@@ -234,6 +277,19 @@ class BatchSaveWorker(QRunnable):
                     pdf_images.append(buf.getvalue())
                 with open(pdf_path, "wb") as fh:
                     fh.write(img2pdf.convert(pdf_images))
+
+            log_text = _template_log_text(
+                spec,
+                self.filter_id,
+                self.output_dir,
+                mode="toate imaginile",
+                bg_color=self.bg_color,
+                files_total=total,
+                files_saved=len(jpg_paths),
+                pdf_path=pdf_path,
+                jpeg_quality=jpeg_q,
+            )
+            (self.output_dir / "template_folosit.log").write_text(log_text, encoding="utf-8")
 
             self.signals.done.emit(str(self.output_dir))
         except Exception:
@@ -394,6 +450,9 @@ class MainWindow(QWidget):
 
         self._build_ui()
         self._wire()
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
         # Restore last folder
         last = self.cfg.get("last_folder")
@@ -466,6 +525,9 @@ class MainWindow(QWidget):
         self.preview_label.setStyleSheet("color:#777; font-size:14px;")
         self.preview_scroll.setWidget(self.preview_label)
         self.preview_scroll.setStyleSheet("background:#3a3a3a; border:none;")
+        self.preview_scroll.installEventFilter(self)
+        self.preview_scroll.viewport().installEventFilter(self)
+        self.preview_label.installEventFilter(self)
         center_l.addWidget(self.preview_scroll)
 
         # ----- RIGHT panel (filter buttons, scrollable) -----
@@ -548,7 +610,7 @@ class MainWindow(QWidget):
         self.btn_more.setMinimumHeight(36)
         self.btn_more.setCheckable(True)
         self.btn_more.setToolTip(
-            f"Deschide cele {len(self.photoscape_filter_ids)} template-uri PhotoScape"
+            f"Deschide cele {len(self.photoscape_filter_ids)} template-uri suplimentare"
         )
         self.btn_more.setStyleSheet(self._more_btn_style(False))
         right_l.addWidget(self.btn_more)
@@ -711,6 +773,27 @@ class MainWindow(QWidget):
         self.btn_save_one.clicked.connect(self.save_current)
         self.btn_save_all.clicked.connect(self.save_all)
 
+    def _zoom_from_wheel(self, event) -> bool:
+        if self.preview_source_img is None or not (event.modifiers() & Qt.ControlModifier):
+            return False
+        delta = event.angleDelta().y()
+        if delta > 0:
+            self._change_zoom(1.15)
+        elif delta < 0:
+            self._change_zoom(1 / 1.15)
+        event.accept()
+        return True
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Wheel and self._zoom_from_wheel(event):
+            return True
+        return super().eventFilter(watched, event)
+
+    def wheelEvent(self, event):
+        if self._zoom_from_wheel(event):
+            return
+        super().wheelEvent(event)
+
     # ---------- Folder / fisiere ----------
     def choose_folder(self):
         start = str(self.current_folder) if self.current_folder else str(Path.home())
@@ -793,18 +876,18 @@ class MainWindow(QWidget):
         self.btn_save_one.setEnabled(self.current_processed is not None)
 
     def show_more_filters(self):
-        """Popup cu template-urile PhotoScape externe: Model 1, Model 2, ..."""
+        """Popup cu template-urile externe: Model 1, Model 2, Linie 1, ..."""
         if not self.photoscape_filter_ids:
             self.btn_more.setChecked(False)
             QMessageBox.information(
                 self,
                 "More",
-                "Nu am gasit scripturi .py in folderul original_scripts\\Photoscape.",
+                "Nu am gasit template-uri suplimentare.",
             )
             return
 
         dialog = QDialog(self)
-        dialog.setWindowTitle("Template-uri PhotoScape")
+        dialog.setWindowTitle("Template-uri suplimentare")
         dialog.resize(760, 540)
         dialog.setStyleSheet(
             "QDialog { background:#252525; color:#ddd; }"
@@ -819,8 +902,8 @@ class MainWindow(QWidget):
         outer.setSpacing(10)
 
         title = QLabel(
-            f"Template-uri PhotoScape ({len(self.photoscape_filter_ids)}) - "
-            "apasa un model pentru preview"
+            f"Template-uri suplimentare ({len(self.photoscape_filter_ids)}) - "
+            "apasa un template pentru preview"
         )
         title.setStyleSheet("font-weight:bold; font-size:13px;")
         outer.addWidget(title)
@@ -1008,6 +1091,17 @@ class MainWindow(QWidget):
         if not ok:
             QMessageBox.critical(self, "Eroare", f"Nu pot salva: {out_jpg}")
             return
+        log_text = _template_log_text(
+            spec,
+            self.current_filter_id,
+            out_dir,
+            mode="imagine curenta",
+            bg_color=self.bg_color,
+            current_file=self.current_file,
+            output_file=out_jpg,
+            jpeg_quality=jpeg_q,
+        )
+        (out_dir / "template_folosit.log").write_text(log_text, encoding="utf-8")
         self.status.setText(f"Salvat JPG (q={jpeg_q}): {out_jpg}")
 
     def save_all(self):
