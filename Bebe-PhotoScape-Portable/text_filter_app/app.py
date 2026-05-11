@@ -1,0 +1,1070 @@
+"""
+Bebe Text Filter - aplicatie desktop pentru curatare/inchidere text in imagini.
+
+Layout:
+  - Stanga: arbore foldere + lista imagini (thumbnails)
+  - Centru: preview imagine (originala sau procesata)
+  - Dreapta: 4 butoane filtre (cele 4 scripturi Python)
+  - Jos: butoane Save (curent / toate)
+
+Folderul curent este salvat intre sesiuni in config.json.
+"""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import traceback
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+from PIL import Image
+from PyQt5.QtCore import (
+    QDir, QObject, QRunnable, QSize, Qt, QThreadPool, pyqtSignal, pyqtSlot,
+)
+from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PyQt5.QtWidgets import (
+    QAction, QApplication, QFileDialog, QFileSystemModel, QFrame, QHBoxLayout,
+    QLabel, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+    QDialog, QGridLayout, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QSplitter, QStyle, QToolButton, QTreeView, QVBoxLayout, QWidget,
+)
+from PyQt5.QtGui import QIcon
+
+try:
+    import img2pdf
+    HAS_IMG2PDF = True
+except ImportError:
+    HAS_IMG2PDF = False
+
+from processors import FILTERS, PHOTOSCAPE_FILTER_IDS
+
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
+EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+THUMB_SIZE = 120
+THUMB_BG = "#1f1f1f"
+THUMB_TEXT_H = 30  # spatiu sub thumb pentru numele fisierului
+PREVIEW_MAX = 1600
+DEFAULT_JPEG_QUALITY = 80  # compresie moderata - text foarte clar, fisiere ~40% mai mici
+
+
+# ============================================================
+# Config persistence
+# ============================================================
+def load_config() -> dict:
+    if CONFIG_PATH.exists():
+        try:
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        print(f"Nu pot salva config: {e}")
+
+
+# ============================================================
+# Utilitare imagine -> Qt
+# ============================================================
+def imread_unicode(path: Path) -> Optional[np.ndarray]:
+    """cv2.imread nu suporta caractere non-ASCII pe Windows. Folosim numpy."""
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+        return cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+    except Exception:
+        return None
+
+
+def imwrite_unicode(path: Path, img: np.ndarray, params: list | None = None) -> bool:
+    try:
+        ext = path.suffix
+        ok, buf = cv2.imencode(ext, img, params or [])
+        if not ok:
+            return False
+        buf.tofile(str(path))
+        return True
+    except Exception:
+        return False
+
+
+def make_thumb_pixmap(img: np.ndarray, size: int = THUMB_SIZE) -> QPixmap:
+    """Construieste un thumb size x size cu imaginea centrata pe fundal inchis."""
+    h, w = img.shape[:2]
+    s = min(size / w, size / h)
+    new_w, new_h = max(1, int(w * s)), max(1, int(h * s))
+    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    inner = cv_to_qpixmap(resized)
+    canvas = QPixmap(size, size)
+    canvas.fill(QColor(THUMB_BG))
+    p = QPainter(canvas)
+    p.drawPixmap((size - new_w) // 2, (size - new_h) // 2, inner)
+    p.end()
+    return canvas
+
+
+def cv_to_qpixmap(
+    img: np.ndarray,
+    max_dim: int | None = None,
+    allow_upscale: bool = False,
+) -> QPixmap:
+    """Converteste o imagine OpenCV (gri/BGR/BGRA) intr-un QPixmap."""
+    if img is None:
+        return QPixmap()
+
+    if max_dim is not None:
+        h, w = img.shape[:2]
+        m = max(h, w)
+        if m > max_dim or allow_upscale:
+            scale = max_dim / m
+            interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
+            img = cv2.resize(
+                img,
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                interpolation=interpolation,
+            )
+
+    if img.ndim == 2:
+        h, w = img.shape
+        qimg = QImage(img.tobytes(), w, h, w, QImage.Format_Grayscale8)
+    elif img.shape[2] == 4:
+        h, w = img.shape[:2]
+        rgba = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
+        qimg = QImage(rgba.tobytes(), w, h, 4 * w, QImage.Format_RGBA8888)
+    else:
+        h, w = img.shape[:2]
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.tobytes(), w, h, 3 * w, QImage.Format_RGB888)
+    return QPixmap.fromImage(qimg.copy())
+
+
+# ============================================================
+# Worker pentru procesare in background
+# ============================================================
+class WorkerSignals(QObject):
+    finished = pyqtSignal(object, str)  # (rezultat numpy, filter_id)
+    error = pyqtSignal(str)
+
+
+class ProcessWorker(QRunnable):
+    def __init__(self, img: np.ndarray, filepath: Path, filter_id: str):
+        super().__init__()
+        self.img = img
+        self.filepath = filepath
+        self.filter_id = filter_id
+        self.signals = WorkerSignals()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            fn = FILTERS[self.filter_id]["fn"]
+            result = fn(self.img, self.filepath)
+            self.signals.finished.emit(result, self.filter_id)
+        except Exception:
+            self.signals.error.emit(traceback.format_exc())
+
+
+def _apply_bg_color_to_array(img: np.ndarray, bg_color: tuple) -> np.ndarray:
+    """Aplica bg_color (BGR) peste pixelii light din img. No-op pt alb pur."""
+    if bg_color == (255, 255, 255):
+        return img
+    if img.ndim == 2:
+        bg_mask = img > 200
+        bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    else:
+        bgr = img.copy()
+        bg_mask = np.all(bgr > 200, axis=2)
+    bgr[bg_mask] = bg_color
+    return bgr
+
+
+class BatchSaveWorker(QRunnable):
+    def __init__(self, files: list[Path], output_dir: Path, filter_id: str,
+                 bg_color: tuple = (255, 255, 255)):
+        super().__init__()
+        self.files = files
+        self.output_dir = output_dir
+        self.filter_id = filter_id
+        self.bg_color = bg_color
+        self.signals = BatchSignals()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            spec = FILTERS[self.filter_id]
+            fn = spec["fn"]
+            jpeg_q = DEFAULT_JPEG_QUALITY  # acelasi pentru toate filtrele acum
+
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            jpg_paths: list[Path] = []
+
+            total = len(self.files)
+            for i, f in enumerate(self.files, 1):
+                self.signals.progress.emit(i, total, f.name)
+                img = imread_unicode(f)
+                if img is None:
+                    continue
+                result = fn(img, f)
+                # Aplicam culoarea de fundal aleasa
+                result = _apply_bg_color_to_array(result, self.bg_color)
+                # Salvam ca JPG cu compresie moderata
+                out_jpg = self.output_dir / (f.stem + ".jpg")
+                imwrite_unicode(out_jpg, result, [cv2.IMWRITE_JPEG_QUALITY, jpeg_q])
+                jpg_paths.append(out_jpg)
+
+            # PDF generat ÎNTOTDEAUNA (indiferent de filtru), cu poze in ordinea fisierelor
+            if HAS_IMG2PDF and jpg_paths:
+                self.signals.progress.emit(total, total, "Construiesc PDF...")
+                # Sortam alfabetic ca sa garantam ordinea, chiar daca jpg_paths nu mai e in ordine
+                ordered = sorted(jpg_paths, key=lambda p: p.name.lower())
+                pdf_path = self.output_dir / "Output.pdf"
+                pdf_images = []
+                for cf in ordered:
+                    img_pil = Image.open(cf)
+                    if img_pil.mode != "RGB":
+                        img_pil = img_pil.convert("RGB")
+                    buf = io.BytesIO()
+                    img_pil.save(buf, format="JPEG", quality=jpeg_q)
+                    pdf_images.append(buf.getvalue())
+                with open(pdf_path, "wb") as fh:
+                    fh.write(img2pdf.convert(pdf_images))
+
+            self.signals.done.emit(str(self.output_dir))
+        except Exception:
+            self.signals.error.emit(traceback.format_exc())
+
+
+class BatchSignals(QObject):
+    progress = pyqtSignal(int, int, str)
+    done = pyqtSignal(str)
+    error = pyqtSignal(str)
+
+
+# ============================================================
+# Color picker pentru fundal (popup cu nuante de galben)
+# ============================================================
+class BgColorPicker(QToolButton):
+    """Buton patrat care deschide popup cu 8 nuante (alb + 7 galbenuri).
+    Emite color_selected(BGR tuple) la selectie."""
+
+    color_selected = pyqtSignal(tuple)  # (B, G, R)
+
+    SHADES_RGB = [
+        ((255, 255, 255), "Alb pur (default)"),
+        ((255, 253, 235), "Crem deschis"),
+        ((255, 250, 205), "Galben pal"),
+        ((252, 245, 184), "Lemon chiffon"),
+        ((250, 240, 165), "Galben moale"),
+        ((245, 232, 145), "Crem cald"),
+        ((240, 220, 130), "Galben mediu"),
+        ((235, 210, 110), "Galben auriu"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(28, 28)
+        self.setToolTip("Schimba culoarea de fundal a imaginilor")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setPopupMode(QToolButton.InstantPopup)
+        self._set_swatch((250, 240, 165))  # arata galben pal in mod default
+
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background:#2b2b2b; color:#ddd; border:1px solid #555; padding:4px; }"
+            "QMenu::item { padding:6px 18px 6px 32px; border-radius:3px; }"
+            "QMenu::item:selected { background:#1565c0; color:white; }"
+            "QMenu::icon { left:6px; }"
+        )
+        for rgb, name in self.SHADES_RGB:
+            r, g, b = rgb
+            pix = QPixmap(20, 20)
+            pix.fill(QColor(r, g, b))
+            action = QAction(QIcon(pix), name, menu)
+            # In OpenCV folosim BGR
+            action.triggered.connect(lambda _checked, c=(b, g, r), v=rgb:
+                                     self._on_pick(c, v))
+            menu.addAction(action)
+        self.setMenu(menu)
+        # Eliminam sageata implicita
+        self.setStyleSheet(self.styleSheet() + " QToolButton::menu-indicator { image: none; width: 0; }")
+
+    def _set_swatch(self, rgb):
+        r, g, b = rgb
+        self.setStyleSheet(
+            f"QToolButton {{"
+            f"  background:rgb({r},{g},{b});"
+            f"  border:2px solid #888;"
+            f"  border-radius:4px;"
+            f"}}"
+            f"QToolButton:hover {{ border:2px solid #fff; }}"
+        )
+
+    def _on_pick(self, bgr, rgb):
+        self._set_swatch(rgb)
+        self.color_selected.emit(bgr)
+
+
+# ============================================================
+# Widget pentru thumbnails
+# ============================================================
+class ThumbList(QListWidget):
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListView.IconMode)
+        self.setIconSize(QSize(THUMB_SIZE, THUMB_SIZE))
+        # gridSize = celula fixa pentru fiecare item -> latime uniforma, fara saritura
+        self.setGridSize(QSize(THUMB_SIZE + 12, THUMB_SIZE + THUMB_TEXT_H))
+        self.setResizeMode(QListView.Adjust)
+        self.setMovement(QListView.Static)
+        self.setSpacing(2)
+        self.setUniformItemSizes(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setTextElideMode(Qt.ElideMiddle)
+        self.setWordWrap(False)
+        self.setSelectionRectVisible(False)
+        # Border 1px inclus si cand NU e selectat -> dimensiune constanta = nicio sariutra
+        self.setStyleSheet(
+            "QListWidget { background:#2b2b2b; color:#ddd; border:none; outline:0; }"
+            "QListWidget::item {"
+            "  border:1px solid transparent;"
+            "  border-radius:3px;"
+            "  padding:2px;"
+            "  margin:0;"
+            "}"
+            "QListWidget::item:selected {"
+            "  background:#1565c0;"
+            "  color:white;"
+            "  border:1px solid #64b5f6;"
+            "}"
+        )
+        self._files: list[Path] = []
+
+    def populate(self, files: list[Path]):
+        self.clear()
+        self._files = files
+        item_size = QSize(THUMB_SIZE + 12, THUMB_SIZE + THUMB_TEXT_H)
+        # placeholder pentru pana se incarca thumb-ul real (fundal uniform)
+        placeholder = QPixmap(THUMB_SIZE, THUMB_SIZE)
+        placeholder.fill(QColor(THUMB_BG))
+        from PyQt5.QtGui import QIcon
+        placeholder_icon = QIcon(placeholder)
+        for f in files:
+            item = QListWidgetItem(f.name)
+            item.setData(Qt.UserRole, str(f))
+            item.setSizeHint(item_size)
+            item.setTextAlignment(Qt.AlignHCenter | Qt.AlignBottom)
+            item.setToolTip(f.name)
+            item.setIcon(placeholder_icon)
+            self.addItem(item)
+
+    def files(self) -> list[Path]:
+        return list(self._files)
+
+
+# ============================================================
+# Aplicatia principala
+# ============================================================
+class MainWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Bebe Text Filter")
+        self.resize(1500, 900)
+
+        self.cfg = load_config()
+        self.thread_pool = QThreadPool.globalInstance()
+
+        self.current_folder: Optional[Path] = None
+        self.current_file: Optional[Path] = None
+        self.current_original: Optional[np.ndarray] = None
+        self.current_processed: Optional[np.ndarray] = None
+        self.current_filter_id: Optional[str] = None
+        self.active_filter_btn: Optional[QPushButton] = None
+        self.photoscape_filter_ids = list(PHOTOSCAPE_FILTER_IDS)
+        self.preview_source_img: Optional[np.ndarray] = None
+        self.preview_zoom: float = 1.0
+        # Background color (BGR) - default alb pur (no-op la apply)
+        self.bg_color: tuple = (255, 255, 255)
+
+        self._build_ui()
+        self._wire()
+
+        # Restore last folder
+        last = self.cfg.get("last_folder")
+        if last and Path(last).is_dir():
+            self.set_folder(Path(last))
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Top bar
+        top = QHBoxLayout()
+        top.setContentsMargins(8, 6, 8, 6)
+        top.setSpacing(8)
+        folder_lbl = QLabel("Folder:")
+        folder_lbl.setStyleSheet("color:#aaa;")
+        self.folder_label = QLabel("Niciun folder selectat")
+        self.folder_label.setStyleSheet("color:#ddd; font-weight:bold;")
+        self.btn_choose = QPushButton("  Alege folder cu imagini")
+        self.btn_choose.setIcon(self.style().standardIcon(QStyle.SP_DirOpenIcon))
+        self.btn_choose.setIconSize(QSize(20, 20))
+        self.btn_choose.setMinimumHeight(36)
+        self.btn_choose.setCursor(Qt.PointingHandCursor)
+        self.btn_choose.setToolTip("Deschide selectorul de folder (Ctrl+O)")
+        self.btn_choose.setShortcut("Ctrl+O")
+        self.btn_choose.setStyleSheet(
+            "QPushButton {"
+            "  background:#e67e22; color:white; font-weight:bold;"
+            "  border:none; border-radius:5px; padding:4px 16px;"
+            "}"
+            "QPushButton:hover { background:#f39c12; }"
+            "QPushButton:pressed { background:#d35400; }"
+            "QPushButton:disabled { background:#555; color:#999; }"
+        )
+        top.addWidget(folder_lbl)
+        top.addWidget(self.folder_label, 1)
+        top.addWidget(self.btn_choose)
+        top_w = QWidget()
+        top_w.setLayout(top)
+        top_w.setStyleSheet("background:#1f1f1f; color:#ddd;")
+        root.addWidget(top_w)
+
+        # Main splitter
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setStyleSheet("QSplitter::handle { background:#3a3a3a; }")
+
+        # ----- LEFT panel (thumbnails) -----
+        left = QWidget()
+        left_l = QVBoxLayout(left)
+        left_l.setContentsMargins(4, 4, 4, 4)
+        left_l.setSpacing(4)
+        left_label = QLabel("Imagini")
+        left_label.setStyleSheet("color:#aaa; padding:4px;")
+        self.thumbs = ThumbList()
+        left_l.addWidget(left_label)
+        left_l.addWidget(self.thumbs, 1)
+        left.setStyleSheet("background:#2b2b2b;")
+
+        # ----- CENTER panel (preview) -----
+        center = QWidget()
+        center_l = QVBoxLayout(center)
+        center_l.setContentsMargins(0, 0, 0, 0)
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setAlignment(Qt.AlignCenter)
+        self.preview_label = QLabel("Selecteaza un folder si apoi o imagine")
+        self.preview_label.setAlignment(Qt.AlignCenter)
+        self.preview_label.setStyleSheet("color:#777; font-size:14px;")
+        self.preview_scroll.setWidget(self.preview_label)
+        self.preview_scroll.setStyleSheet("background:#3a3a3a; border:none;")
+        center_l.addWidget(self.preview_scroll)
+
+        # ----- RIGHT panel (filter buttons, scrollable) -----
+        right = QWidget()
+        right_outer_l = QVBoxLayout(right)
+        right_outer_l.setContentsMargins(0, 0, 0, 0)
+        right_outer_l.setSpacing(0)
+
+        # Header: "FILTRE" + buton color picker pentru fundal
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(12, 6, 8, 6)
+        right_title = QLabel("FILTRE")
+        right_title.setStyleSheet("color:#ddd; font-weight:bold;")
+        self.bg_picker = BgColorPicker()
+        self.bg_picker.color_selected.connect(self._on_bg_color_change)
+        title_row.addWidget(right_title, 1)
+        title_row.addWidget(self.bg_picker)
+        title_w = QWidget()
+        title_w.setLayout(title_row)
+        title_w.setStyleSheet("background:#1f1f1f;")
+        right_outer_l.addWidget(title_w)
+
+        # Scroll area pentru filtre + grupuri
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right_scroll.setStyleSheet(
+            "QScrollArea { background:#2b2b2b; border:none; }"
+            "QScrollBar:vertical { background:#2b2b2b; width:10px; }"
+            "QScrollBar::handle:vertical { background:#555; border-radius:4px; }"
+        )
+        right_inner = QWidget()
+        right_l = QVBoxLayout(right_inner)
+        right_l.setContentsMargins(8, 8, 8, 8)
+        right_l.setSpacing(6)
+
+        self.filter_buttons: dict[str, QPushButton] = {}
+        last_group: Optional[str] = None
+        for fid, spec in FILTERS.items():
+            if spec.get("is_photoscape"):
+                continue
+            grp = spec.get("group", "")
+            if grp and grp != last_group:
+                if last_group is not None:
+                    right_l.addSpacing(8)
+                grp_lbl = QLabel(grp.upper())
+                grp_lbl.setStyleSheet(
+                    "color:#888; font-size:10px; font-weight:bold;"
+                    " padding:6px 4px 2px 4px; border-bottom:1px solid #444;"
+                )
+                right_l.addWidget(grp_lbl)
+                last_group = grp
+            btn = QPushButton(spec["label"])
+            btn.setMinimumHeight(46)
+            btn.setToolTip(spec["desc"])
+            btn.setCheckable(True)
+            btn.setStyleSheet(self._btn_style(False))
+            btn.clicked.connect(lambda _checked, fid=fid: self.apply_filter(fid))
+            right_l.addWidget(btn)
+            self.filter_buttons[fid] = btn
+
+        right_l.addSpacing(12)
+        self.btn_original = QPushButton("Vezi original")
+        self.btn_original.setMinimumHeight(36)
+        self.btn_original.setCheckable(True)
+        self.btn_original.setStyleSheet(
+            "QPushButton {"
+            "  background:#444; color:#ddd;"
+            "  border:1px solid #555; border-radius:4px;"
+            "}"
+            "QPushButton:hover { background:#555; }"
+            "QPushButton:checked {"
+            "  background:#c62828; color:white;"
+            "  border:2px solid #ef5350; font-weight:bold;"
+            "}"
+        )
+        right_l.addWidget(self.btn_original)
+
+        self.btn_more = QPushButton("More")
+        self.btn_more.setMinimumHeight(36)
+        self.btn_more.setCheckable(True)
+        self.btn_more.setToolTip(
+            f"Deschide cele {len(self.photoscape_filter_ids)} template-uri PhotoScape"
+        )
+        self.btn_more.setStyleSheet(self._more_btn_style(False))
+        right_l.addWidget(self.btn_more)
+
+        zoom_row = QHBoxLayout()
+        zoom_row.setContentsMargins(0, 0, 0, 0)
+        zoom_row.setSpacing(6)
+        self.btn_zoom_out = QToolButton()
+        self.btn_zoom_out.setIcon(self._make_zoom_icon("-"))
+        self.btn_zoom_out.setIconSize(QSize(24, 24))
+        self.btn_zoom_out.setToolTip("Micsoareaza preview-ul")
+        self.btn_zoom_out.setCursor(Qt.PointingHandCursor)
+        self.btn_zoom_out.setMinimumHeight(34)
+        self.btn_zoom_out.setStyleSheet(self._zoom_btn_style())
+        self.btn_zoom_in = QToolButton()
+        self.btn_zoom_in.setIcon(self._make_zoom_icon("+"))
+        self.btn_zoom_in.setIconSize(QSize(24, 24))
+        self.btn_zoom_in.setToolTip("Mareste preview-ul")
+        self.btn_zoom_in.setCursor(Qt.PointingHandCursor)
+        self.btn_zoom_in.setMinimumHeight(34)
+        self.btn_zoom_in.setStyleSheet(self._zoom_btn_style())
+        zoom_row.addWidget(self.btn_zoom_out)
+        zoom_row.addWidget(self.btn_zoom_in)
+        zoom_w = QWidget()
+        zoom_w.setLayout(zoom_row)
+        right_l.addWidget(zoom_w)
+
+        right_l.addStretch(1)
+
+        self.right_info = QLabel("")
+        self.right_info.setWordWrap(True)
+        self.right_info.setStyleSheet("color:#999; font-size:11px; padding:6px;")
+        right_l.addWidget(self.right_info)
+        right_inner.setStyleSheet("background:#2b2b2b; color:#ddd;")
+        right_scroll.setWidget(right_inner)
+        right_outer_l.addWidget(right_scroll, 1)
+        right.setFixedWidth(220)
+
+        splitter.addWidget(left)
+        splitter.addWidget(center)
+        splitter.addWidget(right)
+        splitter.setSizes([260, 1020, 220])
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        root.addWidget(splitter, 1)
+
+        # ----- BOTTOM bar -----
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(8, 6, 8, 6)
+        self.status = QLabel("Gata")
+        self.status.setStyleSheet("color:#bbb;")
+        self.size_info = QLabel("")
+        self.size_info.setStyleSheet("color:#888; padding:0 12px;")
+        self.progress = QProgressBar()
+        self.progress.setFixedWidth(220)
+        self.progress.setVisible(False)
+        self.btn_save_one = QPushButton("Salveaza imaginea curenta")
+        self.btn_save_one.setEnabled(False)
+        self.btn_save_one.setMinimumHeight(34)
+        self.btn_save_one.setStyleSheet(
+            "QPushButton { background:#2e7d32; color:white; padding:0 14px; border:none; border-radius:4px; }"
+            "QPushButton:hover:enabled { background:#388e3c; }"
+            "QPushButton:disabled { background:#444; color:#888; }"
+        )
+        self.btn_save_all = QPushButton("Salveaza TOATE imaginile")
+        self.btn_save_all.setEnabled(False)
+        self.btn_save_all.setMinimumHeight(34)
+        self.btn_save_all.setStyleSheet(
+            "QPushButton { background:#1565c0; color:white; padding:0 14px; border:none; border-radius:4px; }"
+            "QPushButton:hover:enabled { background:#1976d2; }"
+            "QPushButton:disabled { background:#444; color:#888; }"
+        )
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(self.size_info)
+        bottom.addWidget(self.progress)
+        bottom.addWidget(self.btn_save_one)
+        bottom.addWidget(self.btn_save_all)
+        bottom_w = QWidget()
+        bottom_w.setLayout(bottom)
+        bottom_w.setStyleSheet("background:#1f1f1f;")
+        root.addWidget(bottom_w)
+
+        self.setStyleSheet("QWidget { background:#2b2b2b; color:#ddd; }")
+
+    @staticmethod
+    def _btn_style(active: bool) -> str:
+        if active:
+            return (
+                "QPushButton { background:#1565c0; color:white; border:2px solid #64b5f6;"
+                " border-radius:4px; font-weight:bold; }"
+            )
+        return (
+            "QPushButton { background:#3a3a3a; color:#ddd; border:1px solid #555;"
+            " border-radius:4px; }"
+            "QPushButton:hover { background:#4a4a4a; }"
+        )
+
+    @staticmethod
+    def _more_btn_style(active: bool) -> str:
+        if active:
+            return (
+                "QPushButton { background:#7b1fa2; color:white; border:2px solid #ce93d8;"
+                " border-radius:4px; font-weight:bold; }"
+                "QPushButton:hover { background:#8e24aa; }"
+            )
+        return (
+            "QPushButton { background:#5e35b1; color:white; border:1px solid #7e57c2;"
+            " border-radius:4px; font-weight:bold; }"
+            "QPushButton:hover { background:#673ab7; }"
+            "QPushButton:disabled { background:#444; color:#888; border:1px solid #555; }"
+        )
+
+    @staticmethod
+    def _model_btn_style(active: bool) -> str:
+        if active:
+            return (
+                "QPushButton { background:#1565c0; color:white; border:2px solid #90caf9;"
+                " border-radius:4px; font-weight:bold; padding:6px; }"
+            )
+        return (
+            "QPushButton { background:#333; color:#ddd; border:1px solid #555;"
+            " border-radius:4px; padding:6px; }"
+            "QPushButton:hover { background:#454545; border-color:#777; }"
+        )
+
+    @staticmethod
+    def _zoom_btn_style() -> str:
+        return (
+            "QToolButton { background:#3f3f3f; color:white; border:1px solid #666;"
+            " border-radius:4px; padding:4px; }"
+            "QToolButton:hover { background:#505050; border-color:#888; }"
+            "QToolButton:pressed { background:#2f2f2f; }"
+            "QToolButton:disabled { background:#333; border-color:#444; }"
+        )
+
+    @staticmethod
+    def _make_zoom_icon(sign: str) -> QIcon:
+        pix = QPixmap(28, 28)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor("#f5f5f5"), 2)
+        painter.setPen(pen)
+        painter.drawEllipse(5, 5, 13, 13)
+        painter.drawLine(16, 16, 23, 23)
+        painter.drawLine(9, 12, 15, 12)
+        if sign == "+":
+            painter.drawLine(12, 9, 12, 15)
+        painter.end()
+        return QIcon(pix)
+
+    def _wire(self):
+        self.btn_choose.clicked.connect(self.choose_folder)
+        self.thumbs.currentItemChanged.connect(self._on_thumb_change)
+        self.btn_original.clicked.connect(self.show_original)
+        self.btn_more.clicked.connect(self.show_more_filters)
+        self.btn_zoom_in.clicked.connect(lambda: self._change_zoom(1.25))
+        self.btn_zoom_out.clicked.connect(lambda: self._change_zoom(0.8))
+        self.btn_save_one.clicked.connect(self.save_current)
+        self.btn_save_all.clicked.connect(self.save_all)
+
+    # ---------- Folder / fisiere ----------
+    def choose_folder(self):
+        start = str(self.current_folder) if self.current_folder else str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "Alege folderul cu imagini", start)
+        if folder:
+            self.set_folder(Path(folder))
+
+    def set_folder(self, folder: Path):
+        self.current_folder = folder
+        self.folder_label.setText(str(folder))
+        self.cfg["last_folder"] = str(folder)
+        save_config(self.cfg)
+
+        files = sorted(
+            (f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in EXTENSIONS),
+            key=lambda p: p.name.lower(),
+        )
+        self.thumbs.populate(files)
+        self.status.setText(f"{len(files)} imagini in folder")
+        self.btn_save_all.setEnabled(len(files) > 0 and self.current_filter_id is not None)
+
+        # Lazy-load thumbnails (in batch mic, fara sa blocheze UI-ul)
+        self._load_thumbnails(files)
+
+    def _load_thumbnails(self, files: list[Path]):
+        from PyQt5.QtCore import QTimer
+        self._thumb_queue = list(enumerate(files))
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.timeout.connect(self._load_next_thumb)
+        self._thumb_timer.start(8)
+
+    def _load_next_thumb(self):
+        if not self._thumb_queue:
+            self._thumb_timer.stop()
+            return
+        idx, f = self._thumb_queue.pop(0)
+        try:
+            img = imread_unicode(f)
+            if img is not None:
+                pix = make_thumb_pixmap(img, THUMB_SIZE)
+                from PyQt5.QtGui import QIcon
+                item = self.thumbs.item(idx)
+                if item is not None:
+                    item.setIcon(QIcon(pix))
+        except Exception:
+            pass
+
+    def _on_thumb_change(self, current, previous):
+        if current is None:
+            return
+        path = Path(current.data(Qt.UserRole))
+        self.load_image(path)
+
+    def load_image(self, path: Path):
+        img = imread_unicode(path)
+        if img is None:
+            self.status.setText(f"Nu pot citi: {path.name}")
+            return
+        self.current_file = path
+        self.current_original = img
+        self.current_processed = None
+        # Filtrul activ ramane "lipit": daca exista unul, il re-aplicam pe noua imagine.
+        # Daca nu, aratam originalul.
+        if self.current_filter_id is not None:
+            self.apply_filter(self.current_filter_id)
+        else:
+            self._show_image(img, label=f"Original - {path.name}")
+            self.btn_save_one.setEnabled(False)
+
+    def show_original(self):
+        """Vizualizare temporara a originalului. Nu sterge filtrul activ —
+        click pe alta imagine sau pe acelasi buton de filtru reaplica filtrul."""
+        if self.current_original is None:
+            self.btn_original.setChecked(False)
+            return
+        name = self.current_file.name if self.current_file else ""
+        suffix = " (filtru pastrat)" if self.current_filter_id else ""
+        self._show_image(self.current_original, label=f"Original - {name}{suffix}")
+        self.btn_original.setChecked(True)  # vizual ROSU dupa click
+        self.btn_save_one.setEnabled(self.current_processed is not None)
+
+    def show_more_filters(self):
+        """Popup cu template-urile PhotoScape externe: Model 1, Model 2, ..."""
+        if not self.photoscape_filter_ids:
+            self.btn_more.setChecked(False)
+            QMessageBox.information(
+                self,
+                "More",
+                "Nu am gasit scripturi .py in folderul original_scripts\\Photoscape.",
+            )
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Template-uri PhotoScape")
+        dialog.resize(760, 540)
+        dialog.setStyleSheet(
+            "QDialog { background:#252525; color:#ddd; }"
+            "QLabel { color:#ddd; }"
+            "QScrollArea { background:#252525; border:1px solid #444; }"
+            "QScrollBar:vertical { background:#2b2b2b; width:10px; }"
+            "QScrollBar::handle:vertical { background:#555; border-radius:4px; }"
+        )
+
+        outer = QVBoxLayout(dialog)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(10)
+
+        title = QLabel(
+            f"Template-uri PhotoScape ({len(self.photoscape_filter_ids)}) - "
+            "apasa un model pentru preview"
+        )
+        title.setStyleSheet("font-weight:bold; font-size:13px;")
+        outer.addWidget(title)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        grid_widget = QWidget()
+        grid = QGridLayout(grid_widget)
+        grid.setContentsMargins(8, 8, 8, 8)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+
+        columns = 4
+        for idx, fid in enumerate(self.photoscape_filter_ids):
+            spec = FILTERS[fid]
+            btn = QPushButton(spec["label"])
+            btn.setMinimumHeight(42)
+            btn.setToolTip(spec.get("desc", ""))
+            btn.setStyleSheet(self._model_btn_style(self.current_filter_id == fid))
+            btn.clicked.connect(
+                lambda _checked=False, fid=fid, dlg=dialog: self._choose_more_filter(fid, dlg)
+            )
+            row, col = divmod(idx, columns)
+            grid.addWidget(btn, row, col)
+
+        scroll.setWidget(grid_widget)
+        outer.addWidget(scroll, 1)
+
+        close_btn = QPushButton("Inchide")
+        close_btn.setMinimumHeight(34)
+        close_btn.setStyleSheet(
+            "QPushButton { background:#444; color:#ddd; border:1px solid #666;"
+            " border-radius:4px; padding:6px 14px; }"
+            "QPushButton:hover { background:#555; }"
+        )
+        close_btn.clicked.connect(dialog.reject)
+        outer.addWidget(close_btn, 0, Qt.AlignRight)
+
+        dialog.exec_()
+        self._set_active_filter_button(self.current_filter_id)
+
+    def _choose_more_filter(self, filter_id: str, dialog: QDialog):
+        dialog.accept()
+        self.apply_filter(filter_id)
+
+    def _show_image(self, img: np.ndarray, label: str = ""):
+        self.preview_source_img = img
+        pix = cv_to_qpixmap(img, max_dim=self._preview_max_dim(), allow_upscale=True)
+        self.preview_label.setPixmap(pix)
+        self.preview_label.setMinimumSize(pix.size())
+        self.preview_label.setText("")
+        h, w = img.shape[:2]
+        self.size_info.setText(f"{w} x {h}")
+        if label:
+            self.status.setText(label)
+
+    def _preview_max_dim(self) -> int:
+        if self.preview_source_img is None:
+            base_dim = PREVIEW_MAX
+        else:
+            h, w = self.preview_source_img.shape[:2]
+            base_dim = min(PREVIEW_MAX, max(h, w))
+        return max(240, int(base_dim * self.preview_zoom))
+
+    def _render_preview_with_current_zoom(self):
+        if self.preview_source_img is None:
+            return
+        pix = cv_to_qpixmap(
+            self.preview_source_img,
+            max_dim=self._preview_max_dim(),
+            allow_upscale=True,
+        )
+        self.preview_label.setPixmap(pix)
+        self.preview_label.setMinimumSize(pix.size())
+        self.preview_label.setText("")
+
+    def _change_zoom(self, factor: float):
+        if self.preview_source_img is None:
+            return
+        self.preview_zoom = max(0.25, min(2.5, self.preview_zoom * factor))
+        self._render_preview_with_current_zoom()
+        self.status.setText(f"Zoom preview: {int(round(self.preview_zoom * 100))}%")
+
+    def _apply_bg_color(self, img: np.ndarray) -> np.ndarray:
+        """Inlocuieste pixelii light (>200) cu self.bg_color. No-op pt alb."""
+        if self.bg_color == (255, 255, 255):
+            return img
+        if img.ndim == 2:
+            bg_mask = img > 200
+            bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        else:
+            bgr = img.copy()
+            bg_mask = np.all(bgr > 200, axis=2)
+        bgr[bg_mask] = self.bg_color  # BGR
+        return bgr
+
+    def _on_bg_color_change(self, bgr: tuple):
+        """Apelat cand utilizatorul alege o nuanta noua de fundal."""
+        self.bg_color = bgr
+        # Re-display preview-ul curent cu noua culoare
+        if self.current_processed is not None:
+            spec = FILTERS.get(self.current_filter_id, {})
+            label = spec.get("label", "")
+            name = self.current_file.name if self.current_file else ""
+            self._show_image(self._apply_bg_color(self.current_processed),
+                             label=f"Preview '{label}' - {name}")
+        elif self.current_original is not None:
+            # Pe original NU aplic culoarea (vrem sa vedem originalul real)
+            pass
+        self.status.setText(f"Fundal: BGR {self.bg_color}")
+
+    def _set_active_filter_button(self, fid: Optional[str]):
+        for f, btn in self.filter_buttons.items():
+            active = f == fid
+            btn.setChecked(active)
+            btn.setStyleSheet(self._btn_style(active))
+        more_active = fid in self.photoscape_filter_ids if fid else False
+        self.btn_more.setChecked(more_active)
+        self.btn_more.setStyleSheet(self._more_btn_style(more_active))
+
+    # ---------- Aplicare filtru ----------
+    def apply_filter(self, filter_id: str):
+        if self.current_original is None:
+            self.status.setText("Selecteaza intai o imagine")
+            btn = self.filter_buttons.get(filter_id)
+            if btn is not None:
+                btn.setChecked(False)
+            self.btn_more.setChecked(False)
+            self.btn_more.setStyleSheet(self._more_btn_style(False))
+            return
+
+        spec = FILTERS[filter_id]
+        self._set_active_filter_button(filter_id)
+        self.btn_original.setChecked(False)  # iesim din modul "vezi original"
+        self.current_filter_id = filter_id
+        self.right_info.setText(spec["desc"])
+        self.status.setText(f"Procesez cu '{spec['label']}'... astept...")
+        self._set_busy(True)
+
+        worker = ProcessWorker(self.current_original, self.current_file, filter_id)
+        worker.signals.finished.connect(self._on_filter_done)
+        worker.signals.error.connect(self._on_filter_error)
+        self.thread_pool.start(worker)
+
+    def _set_busy(self, busy: bool):
+        self.btn_choose.setEnabled(not busy)
+        self.thumbs.setEnabled(not busy)
+        for btn in self.filter_buttons.values():
+            btn.setEnabled(not busy)
+        self.btn_original.setEnabled(not busy)
+        self.btn_more.setEnabled(not busy)
+        self.btn_zoom_in.setEnabled(not busy)
+        self.btn_zoom_out.setEnabled(not busy)
+        self.btn_save_one.setEnabled(not busy and self.current_processed is not None)
+        self.btn_save_all.setEnabled(
+            not busy and self.current_filter_id is not None and bool(self.thumbs.files())
+        )
+
+    def _on_filter_done(self, result, filter_id: str):
+        self.current_processed = result  # original processed (white bg)
+        spec = FILTERS[filter_id]
+        # Aplicam culoarea de fundal aleasa de utilizator inainte de afisare
+        display = self._apply_bg_color(result)
+        self._show_image(display, label=f"Preview '{spec['label']}' - {self.current_file.name}")
+        self._set_busy(False)
+
+    def _on_filter_error(self, tb: str):
+        self._set_busy(False)
+        self.status.setText("Eroare la procesare")
+        QMessageBox.critical(self, "Eroare la procesare", tb)
+
+    # ---------- Salvare ----------
+    def save_current(self):
+        if self.current_processed is None or self.current_file is None:
+            return
+        spec = FILTERS[self.current_filter_id]
+        out_dir = self.current_folder / "Output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        jpeg_q = DEFAULT_JPEG_QUALITY
+        out_jpg = out_dir / (self.current_file.stem + ".jpg")
+        # Aplicam culoarea de fundal aleasa inainte de salvare
+        to_save = self._apply_bg_color(self.current_processed)
+        ok = imwrite_unicode(out_jpg, to_save,
+                             [cv2.IMWRITE_JPEG_QUALITY, jpeg_q])
+        if not ok:
+            QMessageBox.critical(self, "Eroare", f"Nu pot salva: {out_jpg}")
+            return
+        self.status.setText(f"Salvat JPG (q={jpeg_q}): {out_jpg}")
+
+    def save_all(self):
+        if self.current_filter_id is None or self.current_folder is None:
+            return
+        files = self.thumbs.files()
+        if not files:
+            return
+        spec = FILTERS[self.current_filter_id]
+        jpeg_q = DEFAULT_JPEG_QUALITY
+        msg = (
+            f"Vei procesa si salva {len(files)} imagini cu filtrul '{spec['label']}'.\n\n"
+            f"Iesire: {self.current_folder / 'Output'}\n"
+            f"Format: JPG (calitate {jpeg_q}, compresie moderata)\n"
+            f"PDF combinat: Output.pdf (in ordine alfabetica)\n"
+        )
+        msg += "\nContinui?"
+        if QMessageBox.question(self, "Confirma salvare", msg) != QMessageBox.Yes:
+            return
+
+        out_dir = self.current_folder / "Output"
+        worker = BatchSaveWorker(files, out_dir, self.current_filter_id, self.bg_color)
+        worker.signals.progress.connect(self._on_batch_progress)
+        worker.signals.done.connect(self._on_batch_done)
+        worker.signals.error.connect(self._on_batch_error)
+        self._set_busy(True)
+        self.progress.setVisible(True)
+        self.progress.setValue(0)
+        self.thread_pool.start(worker)
+
+    def _on_batch_progress(self, i: int, total: int, name: str):
+        self.progress.setMaximum(total)
+        self.progress.setValue(i)
+        self.status.setText(f"[{i}/{total}] {name}")
+
+    def _on_batch_done(self, out_dir: str):
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.status.setText(f"Gata! Salvat in: {out_dir}")
+        QMessageBox.information(self, "Gata", f"Toate imaginile au fost salvate in:\n{out_dir}")
+
+    def _on_batch_error(self, tb: str):
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.status.setText("Eroare la batch save")
+        QMessageBox.critical(self, "Eroare la salvare", tb)
+
+
+def main():
+    app = QApplication(sys.argv)
+    font = QFont()
+    font.setPointSize(9)
+    app.setFont(font)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

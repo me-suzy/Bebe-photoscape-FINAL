@@ -1,0 +1,7 @@
+﻿ACEST FOLDER E GOL INTENTIONAT.
+
+Codul real e in:
+  ..\Bebe-PhotoScape-Portable\text_filter_app\
+
+start.bat de aici doar lanseaza aplicatia din noua locatie. 
+Daca vrei, poti sterge tot acest folder si folosi shortcut direct catre noua locatie.

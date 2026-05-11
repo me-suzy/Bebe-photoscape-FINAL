@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# App-specific (config local cu ultimul folder folosit)
+text_filter_app/config.json
+
+# Backup / temp
+*.bak
+*.tmp
+*.log
+*.zip
+
+# Output generat de aplicatie
+Output/
