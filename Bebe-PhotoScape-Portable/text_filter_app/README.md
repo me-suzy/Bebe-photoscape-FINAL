@@ -28,6 +28,23 @@ python app.py
 6. **Salveaza TOATE imaginile** -> proceseaza tot folderul cu filtrul activ in `Output/`
    (creeaza si `Output/Compress/` + PDF cand e cazul).
 
+## Recunoastere text dupa partea de sus/jos
+
+In panoul din dreapta exista trei butoane OCR experimentale:
+- **OCR Auto**: detecteaza pozitia liniei colorate si alege automat partea vizibila.
+- **OCR dupa SUS**: foloseste jumatatea de sus a literelor cand partea de jos e acoperita.
+- **OCR dupa JOS**: foloseste jumatatea de jos a literelor cand partea de sus e acoperita.
+
+Rezultatul se salveaza in `Output/<nume-imagine>.ocr-*.txt`.
+
+Motorul poate fi rulat si separat:
+
+```
+python half_letter_ocr.py imagine.png --mode auto
+python half_letter_ocr.py imagine.png --mode top --debug debug.png
+python half_letter_ocr.py imagine.png --mode bottom
+```
+
 ## Setari salvate
 Fisierul `config.json` retine ultimul folder folosit.
 

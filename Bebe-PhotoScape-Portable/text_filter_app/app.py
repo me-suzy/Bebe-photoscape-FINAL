@@ -41,6 +41,7 @@ except ImportError:
     HAS_IMG2PDF = False
 
 from processors import FILTERS, PHOTOSCAPE_FILTER_IDS
+from half_letter_ocr import recognize_image_text
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
@@ -167,6 +168,27 @@ class ProcessWorker(QRunnable):
             fn = FILTERS[self.filter_id]["fn"]
             result = fn(self.img, self.filepath)
             self.signals.finished.emit(result, self.filter_id)
+        except Exception:
+            self.signals.error.emit(traceback.format_exc())
+
+
+class OcrSignals(QObject):
+    finished = pyqtSignal(object, str)
+    error = pyqtSignal(str)
+
+
+class OcrWorker(QRunnable):
+    def __init__(self, img: np.ndarray, mode: str):
+        super().__init__()
+        self.img = img
+        self.mode = mode
+        self.signals = OcrSignals()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            result = recognize_image_text(self.img, mode=self.mode, debug=True)
+            self.signals.finished.emit(result, self.mode)
         except Exception:
             self.signals.error.emit(traceback.format_exc())
 
@@ -615,6 +637,29 @@ class MainWindow(QWidget):
         self.btn_more.setStyleSheet(self._more_btn_style(False))
         right_l.addWidget(self.btn_more)
 
+        right_l.addSpacing(10)
+        ocr_lbl = QLabel("RECUNOASTERE")
+        ocr_lbl.setStyleSheet(
+            "color:#888; font-size:10px; font-weight:bold;"
+            " padding:6px 4px 2px 4px; border-bottom:1px solid #444;"
+        )
+        right_l.addWidget(ocr_lbl)
+
+        self.ocr_buttons: dict[str, QPushButton] = {}
+        ocr_specs = [
+            ("auto", "OCR Auto", "Alege automat sus/jos dupa pozitia liniei colorate."),
+            ("top", "OCR dupa SUS", "Foloseste partea de sus a literelor cand josul este acoperit."),
+            ("bottom", "OCR dupa JOS", "Foloseste partea de jos a literelor cand susul este acoperit."),
+        ]
+        for mode, label, tip in ocr_specs:
+            btn = QPushButton(label)
+            btn.setMinimumHeight(34)
+            btn.setToolTip(tip)
+            btn.setStyleSheet(self._ocr_btn_style())
+            btn.clicked.connect(lambda _checked=False, mode=mode: self.run_half_ocr(mode))
+            right_l.addWidget(btn)
+            self.ocr_buttons[mode] = btn
+
         zoom_row = QHBoxLayout()
         zoom_row.setContentsMargins(0, 0, 0, 0)
         zoom_row.setSpacing(6)
@@ -735,6 +780,15 @@ class MainWindow(QWidget):
             "QPushButton { background:#333; color:#ddd; border:1px solid #555;"
             " border-radius:4px; padding:6px; }"
             "QPushButton:hover { background:#454545; border-color:#777; }"
+        )
+
+    @staticmethod
+    def _ocr_btn_style() -> str:
+        return (
+            "QPushButton { background:#00695c; color:white; border:1px solid #26a69a;"
+            " border-radius:4px; font-weight:bold; }"
+            "QPushButton:hover { background:#00897b; }"
+            "QPushButton:disabled { background:#444; color:#888; border:1px solid #555; }"
         )
 
     @staticmethod
@@ -876,16 +930,7 @@ class MainWindow(QWidget):
         self.btn_save_one.setEnabled(self.current_processed is not None)
 
     def show_more_filters(self):
-        """Popup cu template-urile externe: Model 1, Model 2, Linie 1, ..."""
-        if not self.photoscape_filter_ids:
-            self.btn_more.setChecked(False)
-            QMessageBox.information(
-                self,
-                "More",
-                "Nu am gasit template-uri suplimentare.",
-            )
-            return
-
+        """Popup cu OCR + template-urile externe: Model 1, Model 2, Linie 1, ..."""
         dialog = QDialog(self)
         dialog.setWindowTitle("Template-uri suplimentare")
         dialog.resize(760, 540)
@@ -902,8 +947,7 @@ class MainWindow(QWidget):
         outer.setSpacing(10)
 
         title = QLabel(
-            f"Template-uri suplimentare ({len(self.photoscape_filter_ids)}) - "
-            "apasa un template pentru preview"
+            "OCR + Template-uri suplimentare - apasa un buton pentru preview/recunoastere"
         )
         title.setStyleSheet("font-weight:bold; font-size:13px;")
         outer.addWidget(title)
@@ -917,6 +961,13 @@ class MainWindow(QWidget):
         grid.setVerticalSpacing(8)
 
         columns = 4
+        template_row_offset = 0
+        if self.photoscape_filter_ids:
+            model_title = QLabel(f"Template-uri externe ({len(self.photoscape_filter_ids)})")
+            model_title.setStyleSheet("color:#ce93d8; font-weight:bold; padding:4px;")
+            grid.addWidget(model_title, template_row_offset, 0, 1, columns)
+            template_row_offset += 1
+
         for idx, fid in enumerate(self.photoscape_filter_ids):
             spec = FILTERS[fid]
             btn = QPushButton(spec["label"])
@@ -927,7 +978,33 @@ class MainWindow(QWidget):
                 lambda _checked=False, fid=fid, dlg=dialog: self._choose_more_filter(fid, dlg)
             )
             row, col = divmod(idx, columns)
-            grid.addWidget(btn, row, col)
+            grid.addWidget(btn, row + template_row_offset, col)
+
+        ocr_row_offset = template_row_offset + (
+            (len(self.photoscape_filter_ids) + columns - 1) // columns
+        )
+        if self.photoscape_filter_ids:
+            ocr_row_offset += 1
+
+        ocr_title = QLabel("Recunoastere text dupa jumatatea vizibila")
+        ocr_title.setStyleSheet("color:#90caf9; font-weight:bold; padding:10px 4px 4px 4px;")
+        grid.addWidget(ocr_title, ocr_row_offset, 0, 1, columns)
+
+        ocr_specs = [
+            ("auto", "OCR Auto", "Alege automat sus/jos dupa pozitia liniei colorate."),
+            ("top", "OCR dupa SUS", "Foloseste partea de sus a literelor cand josul este acoperit."),
+            ("bottom", "OCR dupa JOS", "Foloseste partea de jos a literelor cand susul este acoperit."),
+        ]
+        for idx, (mode, label, tip) in enumerate(ocr_specs):
+            btn = QPushButton(label)
+            btn.setMinimumHeight(42)
+            btn.setToolTip(tip)
+            btn.setStyleSheet(self._ocr_btn_style())
+            btn.clicked.connect(
+                lambda _checked=False, mode=mode, dlg=dialog: self._choose_more_ocr(mode, dlg)
+            )
+            row, col = divmod(idx, columns)
+            grid.addWidget(btn, ocr_row_offset + 1 + row, col)
 
         scroll.setWidget(grid_widget)
         outer.addWidget(scroll, 1)
@@ -948,6 +1025,10 @@ class MainWindow(QWidget):
     def _choose_more_filter(self, filter_id: str, dialog: QDialog):
         dialog.accept()
         self.apply_filter(filter_id)
+
+    def _choose_more_ocr(self, mode: str, dialog: QDialog):
+        dialog.accept()
+        self.run_half_ocr(mode)
 
     def _show_image(self, img: np.ndarray, label: str = ""):
         self.preview_source_img = img
@@ -1024,6 +1105,102 @@ class MainWindow(QWidget):
         self.btn_more.setChecked(more_active)
         self.btn_more.setStyleSheet(self._more_btn_style(more_active))
 
+    # ---------- OCR jumatate sus/jos ----------
+    def run_half_ocr(self, mode: str):
+        if self.current_original is None:
+            self.status.setText("Selecteaza intai o imagine pentru OCR")
+            return
+        labels = {
+            "auto": "OCR Auto",
+            "top": "OCR dupa SUS",
+            "bottom": "OCR dupa JOS",
+        }
+        self.status.setText(f"Rulez {labels.get(mode, mode)}... astept...")
+        self.right_info.setText(
+            "OCR experimental: compara sabloane de litere romanesti folosind "
+            "doar jumatatea vizibila a literelor."
+        )
+        self._set_busy(True)
+        worker = OcrWorker(self.current_original, mode)
+        worker.signals.finished.connect(self._on_half_ocr_done)
+        worker.signals.error.connect(self._on_half_ocr_error)
+        self.thread_pool.start(worker)
+
+    def _on_half_ocr_done(self, result, mode: str):
+        self._set_busy(False)
+        labels = {"auto": "auto", "top": "sus", "bottom": "jos"}
+        mode_names = {"auto": "Auto", "top": "dupa SUS", "bottom": "dupa JOS"}
+        text = (result.text or "").strip()
+        quality = float(getattr(result, "quality", 0.0) or 0.0)
+        confidence = float(getattr(result, "confidence", 0.0) or 0.0)
+        warnings = list(getattr(result, "warnings", []) or [])
+        reliable_lines = [
+            line.text for line in getattr(result, "lines", [])
+            if float(getattr(line, "quality", 0.0) or 0.0) >= 0.68
+        ]
+        filtered_text = "\n".join(reliable_lines).strip()
+        hidden_lines = max(0, len(getattr(result, "lines", [])) - len(reliable_lines))
+        debug_path = None
+        header_lines = [
+            f"Scor OCR: calitate={quality:.3f}, incredere={confidence:.3f}",
+        ]
+        if hidden_lines:
+            header_lines.append(f"Randuri ascunse ca nesigure: {hidden_lines}")
+        if warnings:
+            header_lines.extend(warnings)
+        saved_text = "\n".join(header_lines)
+        if filtered_text:
+            saved_text += "\n\nText filtrat:\n" + filtered_text
+        if text and text != filtered_text:
+            saved_text += "\n\nText brut OCR:\n" + text
+        if self.current_folder is not None and self.current_file is not None:
+            out_dir = self.current_folder / "Output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_txt = out_dir / f"{self.current_file.stem}.ocr-{labels.get(mode, mode)}.txt"
+            out_txt.write_text(saved_text.rstrip() + "\n", encoding="utf-8")
+            if getattr(result, "debug_image", None) is not None:
+                debug_path = out_dir / f"{self.current_file.stem}.ocr-{labels.get(mode, mode)}-preview.jpg"
+                imwrite_unicode(debug_path, result.debug_image, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            self.status.setText(f"OCR salvat: {out_txt}")
+            suffix = f"\n\nSalvat in:\n{out_txt}"
+            if debug_path is not None:
+                suffix += f"\nPreview OCR:\n{debug_path}"
+        else:
+            self.status.setText("OCR terminat")
+            suffix = ""
+
+        if getattr(result, "debug_image", None) is not None:
+            self._show_image(
+                result.debug_image,
+                label=f"Preview OCR {mode_names.get(mode, mode)} - {len(result.lines)} randuri gasite",
+            )
+
+        if not filtered_text or quality < 0.30:
+            shown = (
+                "Recunoasterea nu este suficient de sigura pentru aceasta imagine.\n"
+                "Am salvat textul brut si preview-ul OCR, dar nu il afisez ca rezultat valid.\n\n"
+                "Incearca manual OCR dupa SUS sau OCR dupa JOS, ori o imagine cu litere mai clare."
+            )
+        elif quality < 0.42:
+            intro = (
+                "Recunoastere partiala. Verifica manual textul si casetele din preview.\n"
+                f"Scor: calitate={quality:.3f}, incredere={confidence:.3f}\n\n"
+            )
+            if hidden_lines:
+                intro += f"Am ascuns {hidden_lines} randuri nesigure.\n\n"
+            shown = intro + (filtered_text if len(filtered_text) <= 2200 else filtered_text[:2200] + "\n...")
+        else:
+            intro = f"Scor: calitate={quality:.3f}, incredere={confidence:.3f}\n\n"
+            if hidden_lines:
+                intro += f"Am ascuns {hidden_lines} randuri nesigure.\n\n"
+            shown = intro + (filtered_text if len(filtered_text) <= 2400 else filtered_text[:2400] + "\n...")
+        QMessageBox.information(self, "Recunoastere text", shown + suffix)
+
+    def _on_half_ocr_error(self, tb: str):
+        self._set_busy(False)
+        self.status.setText("Eroare la OCR")
+        QMessageBox.critical(self, "Eroare la OCR", tb)
+
     # ---------- Aplicare filtru ----------
     def apply_filter(self, filter_id: str):
         if self.current_original is None:
@@ -1052,6 +1229,8 @@ class MainWindow(QWidget):
         self.btn_choose.setEnabled(not busy)
         self.thumbs.setEnabled(not busy)
         for btn in self.filter_buttons.values():
+            btn.setEnabled(not busy)
+        for btn in getattr(self, "ocr_buttons", {}).values():
             btn.setEnabled(not busy)
         self.btn_original.setEnabled(not busy)
         self.btn_more.setEnabled(not busy)
