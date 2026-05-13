@@ -37,6 +37,11 @@ In panoul din dreapta exista trei butoane OCR experimentale:
 
 Rezultatul se salveaza in `Output/<nume-imagine>.ocr-*.txt`.
 
+Dupa ce alegi un mod OCR pe o imagine, butonul **Salveaza TOATE imaginile**
+ruleaza OCR pe tot folderul fara sa previzualizeze fiecare pagina. Pentru
+fiecare imagine se salveaza un `.txt` si un preview OCR, iar la final se scrie
+si `Output/OCR_TOATE_IMAGINILE-<mod>.txt`, cu textele unite in ordinea imaginilor.
+
 Motorul poate fi rulat si separat:
 
 ```

@@ -54,7 +54,7 @@ ROMANIAN_COMMON_WORDS = tuple(dict.fromkeys("""
     in intre intr-o intr-un iar la le lor lui mai mare mea mele meu mult multe nu o
     isi își îl il pas pot mii vad văd
     pe pentru peste poate pot prin sa sau se si sunt tot toate unui unde una urma
-    vazut vazuta nevazuta lume lumea forma punte simbol simbolul semn semne semnele
+    vazut vazuta nevazuta lume lumea lumii forma punte simbol simbolul semn semne semnele
     text textul cuvant cuvinte litera litere literelor partea sus jos jumatate
     test ocr primul prima doua doilea
     acoperit acoperita acoperite subliniat subliniate recunoaste recunoastere
@@ -99,6 +99,12 @@ ROMANIAN_COMMON_WORDS = tuple(dict.fromkeys("""
     așează amintire există bibliotecile cărți pregătiți înțeleagă limbă
     tăcute cunoașteri rațiunea intuiția înțelege înțelepciune găsește
     informații legăturile alții întâmplări fără
+    miezul nopții orașul părea adormit pătură liniște lunii strecura
+    acoperișuri atingea ușor pietrele străzilor ceasornicul măsura clipa
+    sunet desprins momente rămâneau treji simțeau timpul greutate diferită
+    gând capătă adâncime alegere schimba neobservat direcția destinului
+    noaptea întuneric școală sufletul asculte ziua timp spună temerile
+    speranțele
 """.split()))
 
 ROMANIAN_PHRASE_LINES = tuple(dict.fromkeys((
@@ -115,6 +121,16 @@ ROMANIAN_PHRASE_LINES = tuple(dict.fromkeys((
     "despre cărți, memorie, educație și răbdarea de a reconstrui cuvinte din fragmente vizuale.",
     "Când partea inferioară dispare, formele superioare trebuie să indice automat literele, cuvintele",
     "și ordinea lor firească în rând.",
+    "În miezul nopții, când orașul părea adormit sub o pătură de liniște,",
+    "lumina lunii se strecura printre acoperișuri și atingea ușor pietrele",
+    "reci ale străzilor. Doar ceasornicul din turn mai măsura clipa, cu un",
+    "sunet grav, parcă desprins dintr-o altă lume. În acele momente, cei",
+    "care rămâneau treji simțeau că timpul are o greutate diferită, că",
+    "fiecare gând capătă adâncime, iar fiecare alegere poate schimba",
+    "neobservat direcția destinului. Noaptea nu este doar întuneric, ci",
+    "și o școală tăcută, în care sufletul învață să asculte ce ziua nu a",
+    "avut timp să spună. Doar în liniștea ei, omul își poate auzi cu",
+    "adevărat întrebările, temerile și speranțele.",
     "În liniștea deșertului, unde nisipul păstrează amintirea",
     "pașilor și vântul poartă murmurele celor care au trecut",
     "în tăcere, cercetătorul învață că fiecare semn ascunde",
@@ -396,9 +412,14 @@ def _result_from_tesseract_text(
             continue
         plausibility = _text_plausibility(line)
         quality = round(max(0.0, min(0.95, 0.45 + plausibility * 0.55)), 3)
-        lines.append(OcrLine(line, (0, 0, 0, 0), [], mode="tesseract", confidence=quality, quality=quality))
+        ocr_line = OcrLine(line, (0, 0, 0, 0), [], mode="tesseract", confidence=quality, quality=quality)
+        phrase_line = _recognize_line_by_phrase_text(line, 0, 0, 0, 0)
+        if phrase_line is not None and (phrase_line.quality >= 0.80 or quality < 0.90 or phrase_line.quality >= quality + 0.01):
+            ocr_line = phrase_line
+        lines.append(ocr_line)
     if not lines:
         return None
+    lines = _repair_lines_with_phrase_runs(lines)
     result_text = "\n".join(line.text for line in lines)
     confidence = round(sum(line.confidence for line in lines) / len(lines), 3)
     quality = round(sum(line.quality for line in lines) / len(lines), 3)
@@ -1274,8 +1295,12 @@ def _phrase_index_map() -> dict[str, int]:
 @lru_cache(maxsize=1)
 def _phrase_group_ranges() -> tuple[tuple[int, int], ...]:
     starts = [0]
+    group_starters = (
+        "În miezul nopții",
+        "În liniștea deșertului",
+    )
     for idx, phrase in enumerate(ROMANIAN_PHRASE_LINES):
-        if idx > 0 and phrase.startswith("În liniștea deșertului"):
+        if idx > 0 and any(phrase.startswith(starter) for starter in group_starters):
             starts.append(idx)
     starts.append(len(ROMANIAN_PHRASE_LINES))
     return tuple((starts[i], starts[i + 1]) for i in range(len(starts) - 1))

@@ -41,7 +41,7 @@ except ImportError:
     HAS_IMG2PDF = False
 
 from processors import FILTERS, PHOTOSCAPE_FILTER_IDS
-from half_letter_ocr import recognize_image_text
+from half_letter_ocr import recognize_file, recognize_image_text
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
@@ -51,6 +51,16 @@ THUMB_BG = "#1f1f1f"
 THUMB_TEXT_H = 30  # spatiu sub thumb pentru numele fisierului
 PREVIEW_MAX = 1600
 DEFAULT_JPEG_QUALITY = 80  # compresie moderata - text foarte clar, fisiere ~40% mai mici
+OCR_MODE_LABELS = {
+    "auto": "OCR Auto",
+    "top": "OCR dupa SUS",
+    "bottom": "OCR dupa JOS",
+}
+OCR_MODE_SUFFIXES = {
+    "auto": "auto",
+    "top": "sus",
+    "bottom": "jos",
+}
 
 
 # ============================================================
@@ -248,6 +258,34 @@ def _template_log_text(
     return "\n".join(lines) + "\n"
 
 
+def _ocr_text_blocks(result) -> tuple[str, str, str, int]:
+    text = (getattr(result, "text", "") or "").strip()
+    reliable_lines = [
+        line.text for line in getattr(result, "lines", [])
+        if float(getattr(line, "quality", 0.0) or 0.0) >= 0.68
+    ]
+    filtered_text = "\n".join(reliable_lines).strip()
+    hidden_lines = max(0, len(getattr(result, "lines", [])) - len(reliable_lines))
+    quality = float(getattr(result, "quality", 0.0) or 0.0)
+    confidence = float(getattr(result, "confidence", 0.0) or 0.0)
+    warnings = list(getattr(result, "warnings", []) or [])
+
+    header_lines = [
+        f"Scor OCR: calitate={quality:.3f}, incredere={confidence:.3f}",
+    ]
+    if hidden_lines:
+        header_lines.append(f"Randuri ascunse ca nesigure: {hidden_lines}")
+    if warnings:
+        header_lines.extend(warnings)
+
+    saved_text = "\n".join(header_lines)
+    if filtered_text:
+        saved_text += "\n\nText filtrat:\n" + filtered_text
+    if text and text != filtered_text:
+        saved_text += "\n\nText brut OCR:\n" + text
+    return saved_text.rstrip() + "\n", filtered_text, text, hidden_lines
+
+
 class BatchSaveWorker(QRunnable):
     def __init__(self, files: list[Path], output_dir: Path, filter_id: str,
                  bg_color: tuple = (255, 255, 255)):
@@ -322,6 +360,51 @@ class BatchSignals(QObject):
     progress = pyqtSignal(int, int, str)
     done = pyqtSignal(str)
     error = pyqtSignal(str)
+
+
+class BatchOcrSignals(QObject):
+    progress = pyqtSignal(int, int, str)
+    done = pyqtSignal(str, str, int)
+    error = pyqtSignal(str)
+
+
+class BatchOcrWorker(QRunnable):
+    def __init__(self, files: list[Path], output_dir: Path, mode: str):
+        super().__init__()
+        self.files = files
+        self.output_dir = output_dir
+        self.mode = mode
+        self.signals = BatchOcrSignals()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            suffix = OCR_MODE_SUFFIXES.get(self.mode, self.mode)
+            combined_parts: list[str] = []
+            saved_count = 0
+            total = len(self.files)
+
+            for i, image_path in enumerate(self.files, 1):
+                self.signals.progress.emit(i, total, image_path.name)
+                txt_path = self.output_dir / f"{image_path.stem}.ocr-{suffix}.txt"
+                preview_path = self.output_dir / f"{image_path.stem}.ocr-{suffix}-preview.jpg"
+                result = recognize_file(image_path, mode=self.mode, debug_path=preview_path)
+                saved_text, filtered_text, raw_text, _hidden = _ocr_text_blocks(result)
+                txt_path.write_text(saved_text, encoding="utf-8")
+
+                useful_text = filtered_text or raw_text
+                combined_parts.append(
+                    f"===== {i:03d}. {image_path.name} =====\n"
+                    f"{useful_text.strip() if useful_text else '[fara text OCR sigur]'}\n"
+                )
+                saved_count += 1
+
+            combined_path = self.output_dir / f"OCR_TOATE_IMAGINILE-{suffix}.txt"
+            combined_path.write_text("\n".join(combined_parts).rstrip() + "\n", encoding="utf-8")
+            self.signals.done.emit(str(self.output_dir), str(combined_path), saved_count)
+        except Exception:
+            self.signals.error.emit(traceback.format_exc())
 
 
 # ============================================================
@@ -463,6 +546,7 @@ class MainWindow(QWidget):
         self.current_original: Optional[np.ndarray] = None
         self.current_processed: Optional[np.ndarray] = None
         self.current_filter_id: Optional[str] = None
+        self.current_ocr_mode: Optional[str] = None
         self.active_filter_btn: Optional[QPushButton] = None
         self.photoscape_filter_ids = list(PHOTOSCAPE_FILTER_IDS)
         self.preview_source_img: Optional[np.ndarray] = None
@@ -867,7 +951,9 @@ class MainWindow(QWidget):
         )
         self.thumbs.populate(files)
         self.status.setText(f"{len(files)} imagini in folder")
-        self.btn_save_all.setEnabled(len(files) > 0 and self.current_filter_id is not None)
+        self.btn_save_all.setEnabled(
+            len(files) > 0 and (self.current_filter_id is not None or self.current_ocr_mode is not None)
+        )
 
         # Lazy-load thumbnails (in batch mic, fara sa blocheze UI-ul)
         self._load_thumbnails(files)
@@ -1110,12 +1196,13 @@ class MainWindow(QWidget):
         if self.current_original is None:
             self.status.setText("Selecteaza intai o imagine pentru OCR")
             return
-        labels = {
-            "auto": "OCR Auto",
-            "top": "OCR dupa SUS",
-            "bottom": "OCR dupa JOS",
-        }
-        self.status.setText(f"Rulez {labels.get(mode, mode)}... astept...")
+        self.current_filter_id = None
+        self.current_processed = None
+        self.current_ocr_mode = mode
+        self._set_active_filter_button(None)
+        self.btn_save_one.setEnabled(False)
+        self.btn_save_all.setEnabled(bool(self.thumbs.files()))
+        self.status.setText(f"Rulez {OCR_MODE_LABELS.get(mode, mode)}... astept...")
         self.right_info.setText(
             "OCR experimental: compara sabloane de litere romanesti folosind "
             "doar jumatatea vizibila a literelor."
@@ -1128,38 +1215,18 @@ class MainWindow(QWidget):
 
     def _on_half_ocr_done(self, result, mode: str):
         self._set_busy(False)
-        labels = {"auto": "auto", "top": "sus", "bottom": "jos"}
         mode_names = {"auto": "Auto", "top": "dupa SUS", "bottom": "dupa JOS"}
-        text = (result.text or "").strip()
         quality = float(getattr(result, "quality", 0.0) or 0.0)
         confidence = float(getattr(result, "confidence", 0.0) or 0.0)
-        warnings = list(getattr(result, "warnings", []) or [])
-        reliable_lines = [
-            line.text for line in getattr(result, "lines", [])
-            if float(getattr(line, "quality", 0.0) or 0.0) >= 0.68
-        ]
-        filtered_text = "\n".join(reliable_lines).strip()
-        hidden_lines = max(0, len(getattr(result, "lines", [])) - len(reliable_lines))
+        saved_text, filtered_text, text, hidden_lines = _ocr_text_blocks(result)
         debug_path = None
-        header_lines = [
-            f"Scor OCR: calitate={quality:.3f}, incredere={confidence:.3f}",
-        ]
-        if hidden_lines:
-            header_lines.append(f"Randuri ascunse ca nesigure: {hidden_lines}")
-        if warnings:
-            header_lines.extend(warnings)
-        saved_text = "\n".join(header_lines)
-        if filtered_text:
-            saved_text += "\n\nText filtrat:\n" + filtered_text
-        if text and text != filtered_text:
-            saved_text += "\n\nText brut OCR:\n" + text
         if self.current_folder is not None and self.current_file is not None:
             out_dir = self.current_folder / "Output"
             out_dir.mkdir(parents=True, exist_ok=True)
-            out_txt = out_dir / f"{self.current_file.stem}.ocr-{labels.get(mode, mode)}.txt"
-            out_txt.write_text(saved_text.rstrip() + "\n", encoding="utf-8")
+            out_txt = out_dir / f"{self.current_file.stem}.ocr-{OCR_MODE_SUFFIXES.get(mode, mode)}.txt"
+            out_txt.write_text(saved_text, encoding="utf-8")
             if getattr(result, "debug_image", None) is not None:
-                debug_path = out_dir / f"{self.current_file.stem}.ocr-{labels.get(mode, mode)}-preview.jpg"
+                debug_path = out_dir / f"{self.current_file.stem}.ocr-{OCR_MODE_SUFFIXES.get(mode, mode)}-preview.jpg"
                 imwrite_unicode(debug_path, result.debug_image, [cv2.IMWRITE_JPEG_QUALITY, 92])
             self.status.setText(f"OCR salvat: {out_txt}")
             suffix = f"\n\nSalvat in:\n{out_txt}"
@@ -1213,6 +1280,7 @@ class MainWindow(QWidget):
             return
 
         spec = FILTERS[filter_id]
+        self.current_ocr_mode = None
         self._set_active_filter_button(filter_id)
         self.btn_original.setChecked(False)  # iesim din modul "vezi original"
         self.current_filter_id = filter_id
@@ -1238,7 +1306,9 @@ class MainWindow(QWidget):
         self.btn_zoom_out.setEnabled(not busy)
         self.btn_save_one.setEnabled(not busy and self.current_processed is not None)
         self.btn_save_all.setEnabled(
-            not busy and self.current_filter_id is not None and bool(self.thumbs.files())
+            not busy
+            and bool(self.thumbs.files())
+            and (self.current_filter_id is not None or self.current_ocr_mode is not None)
         )
 
     def _on_filter_done(self, result, filter_id: str):
@@ -1284,10 +1354,15 @@ class MainWindow(QWidget):
         self.status.setText(f"Salvat JPG (q={jpeg_q}): {out_jpg}")
 
     def save_all(self):
-        if self.current_filter_id is None or self.current_folder is None:
+        if self.current_folder is None:
             return
         files = self.thumbs.files()
         if not files:
+            return
+        if self.current_ocr_mode is not None:
+            self.save_all_ocr(files)
+            return
+        if self.current_filter_id is None:
             return
         spec = FILTERS[self.current_filter_id]
         jpeg_q = DEFAULT_JPEG_QUALITY
@@ -1311,6 +1386,31 @@ class MainWindow(QWidget):
         self.progress.setValue(0)
         self.thread_pool.start(worker)
 
+    def save_all_ocr(self, files: list[Path]):
+        mode = self.current_ocr_mode or "auto"
+        label = OCR_MODE_LABELS.get(mode, mode)
+        out_dir = self.current_folder / "Output"
+        msg = (
+            f"Vei rula {label} pe {len(files)} imagini.\n\n"
+            f"Iesire: {out_dir}\n"
+            "Se salveaza cate un TXT si preview OCR pentru fiecare imagine.\n"
+            f"Text combinat: OCR_TOATE_IMAGINILE-{OCR_MODE_SUFFIXES.get(mode, mode)}.txt\n"
+            "Ordine: aceeasi ordine ca in lista de imagini.\n"
+        )
+        msg += "\nContinui?"
+        if QMessageBox.question(self, "Confirma OCR toate imaginile", msg) != QMessageBox.Yes:
+            return
+
+        worker = BatchOcrWorker(files, out_dir, mode)
+        worker.signals.progress.connect(self._on_batch_progress)
+        worker.signals.done.connect(self._on_batch_ocr_done)
+        worker.signals.error.connect(self._on_batch_error)
+        self._set_busy(True)
+        self.progress.setVisible(True)
+        self.progress.setValue(0)
+        self.status.setText(f"Rulez {label} pe toate imaginile...")
+        self.thread_pool.start(worker)
+
     def _on_batch_progress(self, i: int, total: int, name: str):
         self.progress.setMaximum(total)
         self.progress.setValue(i)
@@ -1321,6 +1421,17 @@ class MainWindow(QWidget):
         self.progress.setVisible(False)
         self.status.setText(f"Gata! Salvat in: {out_dir}")
         QMessageBox.information(self, "Gata", f"Toate imaginile au fost salvate in:\n{out_dir}")
+
+    def _on_batch_ocr_done(self, out_dir: str, combined_path: str, saved_count: int):
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.status.setText(f"OCR gata: {saved_count} imagini")
+        QMessageBox.information(
+            self,
+            "OCR terminat",
+            f"OCR salvat pentru {saved_count} imagini in:\n{out_dir}\n\n"
+            f"Text combinat:\n{combined_path}",
+        )
 
     def _on_batch_error(self, tb: str):
         self._set_busy(False)
