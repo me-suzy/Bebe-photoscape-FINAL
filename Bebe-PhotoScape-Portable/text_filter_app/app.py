@@ -27,10 +27,11 @@ from PyQt5.QtCore import (
 )
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QAction, QApplication, QFileDialog, QFileSystemModel, QFrame, QHBoxLayout,
-    QLabel, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox,
-    QDialog, QGridLayout, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QSplitter, QStyle, QToolButton, QTreeView, QVBoxLayout, QWidget,
+    QAction, QAbstractItemView, QApplication, QFileDialog, QFileSystemModel,
+    QFrame, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
+    QMenu, QMessageBox, QDialog, QGridLayout, QProgressBar, QPushButton,
+    QScrollArea, QSizePolicy, QSplitter, QStyle, QToolButton, QTreeView,
+    QVBoxLayout, QWidget,
 )
 from PyQt5.QtGui import QIcon
 
@@ -45,6 +46,7 @@ from half_letter_ocr import recognize_file, recognize_image_text
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
+APP_ICON_PATH = APP_DIR / "Bebe Text Filter.ico"
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 THUMB_SIZE = 120
 THUMB_BG = "#1f1f1f"
@@ -475,6 +477,9 @@ class BgColorPicker(QToolButton):
 # Widget pentru thumbnails
 # ============================================================
 class ThumbList(QListWidget):
+    itemsDeleted = pyqtSignal(list)
+    orderChanged = pyqtSignal()
+
     def __init__(self):
         super().__init__()
         self.setViewMode(QListView.IconMode)
@@ -482,7 +487,16 @@ class ThumbList(QListWidget):
         # gridSize = celula fixa pentru fiecare item -> latime uniforma, fara saritura
         self.setGridSize(QSize(THUMB_SIZE + 12, THUMB_SIZE + THUMB_TEXT_H))
         self.setResizeMode(QListView.Adjust)
-        self.setMovement(QListView.Static)
+        self.setFlow(QListView.TopToBottom)
+        self.setWrapping(False)
+        self.setMovement(QListView.Snap)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setDragDropOverwriteMode(False)
         self.setSpacing(2)
         self.setUniformItemSizes(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -509,7 +523,7 @@ class ThumbList(QListWidget):
 
     def populate(self, files: list[Path]):
         self.clear()
-        self._files = files
+        self._files = list(files)
         item_size = QSize(THUMB_SIZE + 12, THUMB_SIZE + THUMB_TEXT_H)
         # placeholder pentru pana se incarca thumb-ul real (fundal uniform)
         placeholder = QPixmap(THUMB_SIZE, THUMB_SIZE)
@@ -523,10 +537,89 @@ class ThumbList(QListWidget):
             item.setTextAlignment(Qt.AlignHCenter | Qt.AlignBottom)
             item.setToolTip(f.name)
             item.setIcon(placeholder_icon)
+            item.setFlags(
+                item.flags()
+                | Qt.ItemIsEnabled
+                | Qt.ItemIsSelectable
+                | Qt.ItemIsDragEnabled
+                | Qt.ItemIsDropEnabled
+            )
             self.addItem(item)
 
+    def _sync_files_from_items(self):
+        self._files = [
+            Path(item.data(Qt.UserRole))
+            for i in range(self.count())
+            if (item := self.item(i)) is not None
+        ]
+
     def files(self) -> list[Path]:
+        self._sync_files_from_items()
         return list(self._files)
+
+    def item_for_path(self, path: Path):
+        target = str(path)
+        for i in range(self.count()):
+            item = self.item(i)
+            if item is not None and item.data(Qt.UserRole) == target:
+                return item
+        return None
+
+    def delete_selected_items(self):
+        selected = self.selectedItems()
+        if not selected:
+            return
+        paths = [Path(item.data(Qt.UserRole)) for item in selected]
+        rows = sorted({self.row(item) for item in selected}, reverse=True)
+        for row in rows:
+            self.takeItem(row)
+        self._sync_files_from_items()
+        self.itemsDeleted.emit(paths)
+
+    def contextMenuEvent(self, event):
+        item = self.itemAt(event.pos())
+        if item is None:
+            return
+        if not item.isSelected():
+            self.clearSelection()
+            item.setSelected(True)
+            self.setCurrentItem(item)
+
+        selected_count = len(self.selectedItems())
+        menu = QMenu(self)
+        text = (
+            "Sterge pagina selectata din lista"
+            if selected_count == 1
+            else f"Sterge {selected_count} pagini selectate din lista"
+        )
+        delete_action = menu.addAction(text)
+        delete_action.setShortcut("Delete")
+        if menu.exec_(event.globalPos()) == delete_action:
+            self.delete_selected_items()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Delete:
+            self.delete_selected_items()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        if (
+            event.button() == Qt.LeftButton
+            and event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)
+        ):
+            item = self.itemAt(event.pos())
+            if item is not None:
+                item.setSelected(not item.isSelected())
+                self.setCurrentItem(item)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def dropEvent(self, event):
+        super().dropEvent(event)
+        self._sync_files_from_items()
+        self.orderChanged.emit()
 
 
 # ============================================================
@@ -536,6 +629,8 @@ class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Bebe Text Filter")
+        if APP_ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(APP_ICON_PATH)))
         self.resize(1500, 900)
 
         self.cfg = load_config()
@@ -904,6 +999,8 @@ class MainWindow(QWidget):
     def _wire(self):
         self.btn_choose.clicked.connect(self.choose_folder)
         self.thumbs.currentItemChanged.connect(self._on_thumb_change)
+        self.thumbs.itemsDeleted.connect(self._on_thumbs_deleted)
+        self.thumbs.orderChanged.connect(self._on_thumbs_order_changed)
         self.btn_original.clicked.connect(self.show_original)
         self.btn_more.clicked.connect(self.show_more_filters)
         self.btn_zoom_in.clicked.connect(lambda: self._change_zoom(1.25))
@@ -969,13 +1066,13 @@ class MainWindow(QWidget):
         if not self._thumb_queue:
             self._thumb_timer.stop()
             return
-        idx, f = self._thumb_queue.pop(0)
+        _, f = self._thumb_queue.pop(0)
         try:
             img = imread_unicode(f)
             if img is not None:
                 pix = make_thumb_pixmap(img, THUMB_SIZE)
                 from PyQt5.QtGui import QIcon
-                item = self.thumbs.item(idx)
+                item = self.thumbs.item_for_path(f)
                 if item is not None:
                     item.setIcon(QIcon(pix))
         except Exception:
@@ -986,6 +1083,48 @@ class MainWindow(QWidget):
             return
         path = Path(current.data(Qt.UserRole))
         self.load_image(path)
+
+    def _update_save_all_button(self):
+        self.btn_save_all.setEnabled(
+            bool(self.thumbs.files())
+            and (self.current_filter_id is not None or self.current_ocr_mode is not None)
+        )
+
+    def _clear_preview_after_empty_list(self):
+        self.current_file = None
+        self.current_original = None
+        self.current_processed = None
+        self.preview_source_img = None
+        self.preview_zoom = 1.0
+        self.preview_label.clear()
+        self.preview_label.setMinimumSize(0, 0)
+        self.preview_label.setText("Nu mai sunt imagini in lista")
+        self.size_info.setText("")
+        self.btn_save_one.setEnabled(False)
+
+    def _on_thumbs_deleted(self, paths: list[Path]):
+        deleted = set(paths)
+        count = len(paths)
+        if self.thumbs.count() == 0:
+            self._clear_preview_after_empty_list()
+            self._update_save_all_button()
+            self.status.setText(f"Sterse din lista: {count} imagini")
+            return
+
+        if self.current_file is None or self.current_file in deleted:
+            next_item = self.thumbs.currentItem() or self.thumbs.item(0)
+            if next_item is not None:
+                self.thumbs.clearSelection()
+                next_item.setSelected(True)
+                self.thumbs.setCurrentItem(next_item)
+                self.load_image(Path(next_item.data(Qt.UserRole)))
+
+        self._update_save_all_button()
+        self.status.setText(f"Sterse din lista: {count} imagini")
+
+    def _on_thumbs_order_changed(self):
+        self._update_save_all_button()
+        self.status.setText("Ordinea imaginilor a fost schimbata")
 
     def load_image(self, path: Path):
         img = imread_unicode(path)
@@ -1370,7 +1509,7 @@ class MainWindow(QWidget):
             f"Vei procesa si salva {len(files)} imagini cu filtrul '{spec['label']}'.\n\n"
             f"Iesire: {self.current_folder / 'Output'}\n"
             f"Format: JPG (calitate {jpeg_q}, compresie moderata)\n"
-            f"PDF combinat: Output.pdf (in ordine alfabetica)\n"
+            f"PDF combinat: Output.pdf (in ordinea din lista din stanga)\n"
         )
         msg += "\nContinui?"
         if QMessageBox.question(self, "Confirma salvare", msg) != QMessageBox.Yes:
@@ -1442,6 +1581,8 @@ class MainWindow(QWidget):
 
 def main():
     app = QApplication(sys.argv)
+    if APP_ICON_PATH.exists():
+        app.setWindowIcon(QIcon(str(APP_ICON_PATH)))
     font = QFont()
     font.setPointSize(9)
     app.setFont(font)
