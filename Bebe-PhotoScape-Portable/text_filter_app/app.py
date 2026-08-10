@@ -205,18 +205,30 @@ class OcrWorker(QRunnable):
             self.signals.error.emit(traceback.format_exc())
 
 
-def _apply_bg_color_to_array(img: np.ndarray, bg_color: tuple) -> np.ndarray:
-    """Aplica bg_color (BGR) peste pixelii light din img. No-op pt alb pur."""
-    if bg_color == (255, 255, 255):
+def _apply_colors_to_array(
+    img: np.ndarray,
+    bg_color: tuple = (255, 255, 255),
+    text_color: tuple = (0, 0, 0),
+) -> np.ndarray:
+    """Aplica separat culorile BGR pentru fundal (>200) si text (<128)."""
+    if bg_color == (255, 255, 255) and text_color == (0, 0, 0):
         return img
     if img.ndim == 2:
-        bg_mask = img > 200
+        intensity = img
         bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     else:
         bgr = img.copy()
-        bg_mask = np.all(bgr > 200, axis=2)
+        intensity = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    bg_mask = intensity > 200
+    text_mask = intensity < 128
     bgr[bg_mask] = bg_color
+    bgr[text_mask] = text_color
     return bgr
+
+
+def _apply_bg_color_to_array(img: np.ndarray, bg_color: tuple) -> np.ndarray:
+    """Compatibilitate cu apelurile vechi."""
+    return _apply_colors_to_array(img, bg_color, (0, 0, 0))
 
 
 def _template_log_text(
@@ -225,6 +237,7 @@ def _template_log_text(
     output_dir: Path,
     mode: str,
     bg_color: tuple,
+    text_color: tuple = (0, 0, 0),
     files_total: int = 0,
     files_saved: int = 0,
     current_file: Optional[Path] = None,
@@ -243,6 +256,7 @@ def _template_log_text(
         f"Folder output: {output_dir}",
         f"Calitate JPG: {jpeg_quality}",
         f"Fundal BGR: {bg_color}",
+        f"Text BGR: {text_color}",
     ]
     if spec.get("source_path"):
         lines.append(f"Fisier template: {spec['source_path']}")
@@ -290,12 +304,14 @@ def _ocr_text_blocks(result) -> tuple[str, str, str, int]:
 
 class BatchSaveWorker(QRunnable):
     def __init__(self, files: list[Path], output_dir: Path, filter_id: str,
-                 bg_color: tuple = (255, 255, 255)):
+                 bg_color: tuple = (255, 255, 255),
+                 text_color: tuple = (0, 0, 0)):
         super().__init__()
         self.files = files
         self.output_dir = output_dir
         self.filter_id = filter_id
         self.bg_color = bg_color
+        self.text_color = text_color
         self.signals = BatchSignals()
 
     @pyqtSlot()
@@ -317,7 +333,7 @@ class BatchSaveWorker(QRunnable):
                     continue
                 result = fn(img, f)
                 # Aplicam culoarea de fundal aleasa
-                result = _apply_bg_color_to_array(result, self.bg_color)
+                result = _apply_colors_to_array(result, self.bg_color, self.text_color)
                 # Salvam ca JPG cu compresie moderata
                 out_jpg = self.output_dir / (f.stem + ".jpg")
                 imwrite_unicode(out_jpg, result, [cv2.IMWRITE_JPEG_QUALITY, jpeg_q])
@@ -346,6 +362,7 @@ class BatchSaveWorker(QRunnable):
                 self.output_dir,
                 mode="toate imaginile",
                 bg_color=self.bg_color,
+                text_color=self.text_color,
                 files_total=total,
                 files_saved=len(jpg_paths),
                 pdf_path=pdf_path,
@@ -471,6 +488,71 @@ class BgColorPicker(QToolButton):
     def _on_pick(self, bgr, rgb):
         self._set_swatch(rgb)
         self.color_selected.emit(bgr)
+
+    def set_bgr(self, bgr):
+        b, g, r = bgr
+        self._set_swatch((r, g, b))
+
+
+class TextColorPicker(QToolButton):
+    """Buton patrat cu paleta de culori inchise pentru text."""
+
+    color_selected = pyqtSignal(tuple)  # BGR
+
+    SHADES_RGB = [
+        ((0, 0, 0), "Negru (default)"),
+        ((22, 42, 92), "Bleumarin"),
+        ((18, 66, 128), "Albastru inchis"),
+        ((92, 52, 24), "Maro inchis"),
+        ((22, 88, 45), "Verde inchis"),
+        ((128, 25, 25), "Rosu inchis"),
+        ((92, 20, 48), "Bordo"),
+        ((72, 36, 105), "Mov inchis"),
+        ((48, 48, 48), "Gri antracit"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(28, 28)
+        self.setToolTip("Schimba culoarea textului")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setPopupMode(QToolButton.InstantPopup)
+        self._set_swatch((0, 0, 0))
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background:#2b2b2b; color:#ddd; border:1px solid #555; padding:4px; }"
+            "QMenu::item { padding:6px 18px 6px 32px; border-radius:3px; }"
+            "QMenu::item:selected { background:#1565c0; color:white; }"
+            "QMenu::icon { left:6px; }"
+        )
+        for rgb, name in self.SHADES_RGB:
+            r, g, b = rgb
+            pix = QPixmap(20, 20)
+            pix.fill(QColor(r, g, b))
+            action = QAction(QIcon(pix), name, menu)
+            action.triggered.connect(
+                lambda _checked, c=(b, g, r), v=rgb: self._on_pick(c, v)
+            )
+            menu.addAction(action)
+        self.setMenu(menu)
+        self.setStyleSheet(self.styleSheet() +
+                           " QToolButton::menu-indicator { image: none; width: 0; }")
+
+    def _set_swatch(self, rgb):
+        r, g, b = rgb
+        self.setStyleSheet(
+            f"QToolButton {{ background:rgb({r},{g},{b}); border:2px solid #888;"
+            f" border-radius:4px; }}"
+            f"QToolButton:hover {{ border:2px solid #fff; }}"
+        )
+
+    def _on_pick(self, bgr, rgb):
+        self._set_swatch(rgb)
+        self.color_selected.emit(bgr)
+
+    def set_bgr(self, bgr):
+        b, g, r = bgr
+        self._set_swatch((r, g, b))
 
 
 # ============================================================
@@ -646,8 +728,9 @@ class MainWindow(QWidget):
         self.photoscape_filter_ids = list(PHOTOSCAPE_FILTER_IDS)
         self.preview_source_img: Optional[np.ndarray] = None
         self.preview_zoom: float = 1.0
-        # Background color (BGR) - default alb pur (no-op la apply)
-        self.bg_color: tuple = (255, 255, 255)
+        # Culori BGR memorate intre sesiuni.
+        self.bg_color: tuple = tuple(self.cfg.get("bg_color", [255, 255, 255]))
+        self.text_color: tuple = tuple(self.cfg.get("text_color", [0, 0, 0]))
 
         self._build_ui()
         self._wire()
@@ -743,9 +826,14 @@ class MainWindow(QWidget):
         right_title = QLabel("FILTRE")
         right_title.setStyleSheet("color:#ddd; font-weight:bold;")
         self.bg_picker = BgColorPicker()
+        self.bg_picker.set_bgr(self.bg_color)
         self.bg_picker.color_selected.connect(self._on_bg_color_change)
+        self.text_picker = TextColorPicker()
+        self.text_picker.set_bgr(self.text_color)
+        self.text_picker.color_selected.connect(self._on_text_color_change)
         title_row.addWidget(right_title, 1)
         title_row.addWidget(self.bg_picker)
+        title_row.addWidget(self.text_picker)
         title_w = QWidget()
         title_w.setLayout(title_row)
         title_w.setStyleSheet("background:#1f1f1f;")
@@ -1294,21 +1382,14 @@ class MainWindow(QWidget):
         self.status.setText(f"Zoom preview: {int(round(self.preview_zoom * 100))}%")
 
     def _apply_bg_color(self, img: np.ndarray) -> np.ndarray:
-        """Inlocuieste pixelii light (>200) cu self.bg_color. No-op pt alb."""
-        if self.bg_color == (255, 255, 255):
-            return img
-        if img.ndim == 2:
-            bg_mask = img > 200
-            bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        else:
-            bgr = img.copy()
-            bg_mask = np.all(bgr > 200, axis=2)
-        bgr[bg_mask] = self.bg_color  # BGR
-        return bgr
+        """Aplica impreuna culorile selectate pentru fundal si text."""
+        return _apply_colors_to_array(img, self.bg_color, self.text_color)
 
     def _on_bg_color_change(self, bgr: tuple):
         """Apelat cand utilizatorul alege o nuanta noua de fundal."""
         self.bg_color = bgr
+        self.cfg["bg_color"] = list(bgr)
+        save_config(self.cfg)
         # Re-display preview-ul curent cu noua culoare
         if self.current_processed is not None:
             spec = FILTERS.get(self.current_filter_id, {})
@@ -1320,6 +1401,19 @@ class MainWindow(QWidget):
             # Pe original NU aplic culoarea (vrem sa vedem originalul real)
             pass
         self.status.setText(f"Fundal: BGR {self.bg_color}")
+
+    def _on_text_color_change(self, bgr: tuple):
+        """Schimba imediat culoarea textului in preview si la salvarile viitoare."""
+        self.text_color = bgr
+        self.cfg["text_color"] = list(bgr)
+        save_config(self.cfg)
+        if self.current_processed is not None:
+            spec = FILTERS.get(self.current_filter_id, {})
+            label = spec.get("label", "")
+            name = self.current_file.name if self.current_file else ""
+            self._show_image(self._apply_bg_color(self.current_processed),
+                             label=f"Preview '{label}' - {name}")
+        self.status.setText(f"Text: BGR {self.text_color}")
 
     def _set_active_filter_button(self, fid: Optional[str]):
         for f, btn in self.filter_buttons.items():
@@ -1485,6 +1579,7 @@ class MainWindow(QWidget):
             out_dir,
             mode="imagine curenta",
             bg_color=self.bg_color,
+            text_color=self.text_color,
             current_file=self.current_file,
             output_file=out_jpg,
             jpeg_quality=jpeg_q,
@@ -1516,7 +1611,9 @@ class MainWindow(QWidget):
             return
 
         out_dir = self.current_folder / "Output"
-        worker = BatchSaveWorker(files, out_dir, self.current_filter_id, self.bg_color)
+        worker = BatchSaveWorker(
+            files, out_dir, self.current_filter_id, self.bg_color, self.text_color,
+        )
         worker.signals.progress.connect(self._on_batch_progress)
         worker.signals.done.connect(self._on_batch_done)
         worker.signals.error.connect(self._on_batch_error)
