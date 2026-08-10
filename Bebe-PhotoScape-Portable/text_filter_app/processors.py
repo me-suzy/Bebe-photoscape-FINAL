@@ -834,6 +834,473 @@ def proc_nou_v2(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
     # === 5. Forteaza alb pur ===
     final_text[final_text > 200] = 255
     return final_text
+# ============================================================
+# Nou V.3 / V.4 - motor comun
+# (portat din original_scripts/Nou V3.py si Nou V4.py)
+#
+# Fata de V.2:
+#   - normalizare pe canale separate, nu pe gri. Hartia veche e maro: raportul
+#     cerneala/hartie e de ~2.5 ori mai bun pe albastru decat pe gri, deci pe gri
+#     semnele "=" din formulele sterse dispar complet.
+#   - fundal prin inchidere morfologica, nu prin blur (blur-ul e tras in jos de
+#     textul dens si lasa fantome).
+#   - toti parametrii in inaltimi de litera, deduse din imagine (V.2 avea fereastra
+#     fixa de 25 px, gresita pentru alta rezolutie).
+#   - binarizare cu histereza: prag strict pentru nuclee sigure + prag permisiv
+#     pentru trasee palide, pastrate doar unde un nucleu le confirma.
+#   - curatare STRUCTURALA: pe scanarile astea petele de murdarie sunt mai
+#     INTUNECATE decat textul sters, deci nici un prag de intunecime nu le separa.
+#     Le separa pozitia - coridoarele randurilor de text.
+#   - liniile lungi (filet antet, bare de fractie) sunt protejate; filtrul lui V.2
+#     stergea orice mai lat de 700 px, adica exact filetul de la antet.
+#
+# V.4 adauga fata de V.3:
+#   - deconvolutie Richardson-Lucy (pozele nu sunt doar intunecate, sunt
+#     DEFOCALIZATE; deconvolutia inverseaza matematic imprastierea, nu e sharpen);
+#   - binarizare la 2x, deci pragul decide pe jumatati de pixel pe trasaturi
+#     subtiri; micsorarea inapoi da margini netede in loc de zimti.# ============================================================
+# Nou V.3 / V.4 - motor comun (portat din original_scripts/Nou V3.py si V4.py)
+def _v34_odd(n):
+    n = int(round(n))
+    return n + 1 if n % 2 == 0 else max(3, n)
+
+
+def _v34_is_clean_scan(gray):
+    """Fundalul e deja alb? (scanare procesata, nu fotografie de pagina)"""
+    return bool(np.median(gray) >= 235 and (gray > 232).mean() >= 0.55)
+
+
+def _v34_weighted_median(values, weights):
+    order = np.argsort(values)
+    cum = np.cumsum(weights[order].astype(np.float64))
+    return float(values[order][np.searchsorted(cum, cum[-1] / 2.0)])
+
+
+def _v34_estimate_text_height(binary):
+    """Inaltimea corpului de litera. Mediana ponderata cu aria: praful are arie
+    mica si nu trage rezultatul in jos, cum ar face o mediana simpla."""
+    fallback = max(10.0, binary.shape[0] / 90.0)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if n < 20:
+        return fallback
+    w, h, area = stats[1:, 2], stats[1:, 3], stats[1:, 4]
+    ok = (area >= 8) & (h >= 4) & (w <= 6 * h) & (h <= binary.shape[0] * 0.05)
+    if ok.sum() < 20:
+        return fallback
+    return max(6.0, _v34_weighted_median(h[ok], area[ok]))
+
+
+def _v34_sauvola_threshold(gray, window, k, R=128.0):
+    """Pragul Sauvola: T = m * (1 + k*(s/R - 1)). k mai mare = prag mai strict."""
+    g = gray.astype(np.float32)
+    mean = cv2.boxFilter(g, -1, (window, window), normalize=True,
+                         borderType=cv2.BORDER_REFLECT)
+    sq = cv2.boxFilter(g * g, -1, (window, window), normalize=True,
+                       borderType=cv2.BORDER_REFLECT)
+    std = np.sqrt(np.maximum(sq - mean * mean, 0))
+    return mean * (1.0 + k * (std / R - 1.0))
+
+
+# ------------------------------------------------------- iluminare si cerneala
+def _v34_background(channel, radius, fast=True):
+    """Suprafata de iluminare: inchidere morfologica (sterge textul) + netezire.
+
+    `fast`: se calculeaza pe o imagine micsorata. Fundalul e neted prin definitie,
+    deci nu se pierde precizie, dar e de ~10 ori mai rapid.
+    """
+    if not fast or radius < 24:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_v34_odd(radius), _v34_odd(radius)))
+        bg = cv2.morphologyEx(channel, cv2.MORPH_CLOSE, k)
+        bg = cv2.medianBlur(bg, _v34_odd(radius // 2))
+        return cv2.GaussianBlur(bg, (0, 0), radius / 3.0)
+
+    f = max(2, int(radius // 12))
+    h, w = channel.shape
+    small = cv2.resize(channel, (max(8, w // f), max(8, h // f)),
+                       interpolation=cv2.INTER_AREA)
+    r = max(3.0, radius / f)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_v34_odd(r), _v34_odd(r)))
+    bg = cv2.morphologyEx(small, cv2.MORPH_CLOSE, k)
+    bg = cv2.medianBlur(bg, _v34_odd(max(3, r // 2)))
+    bg = cv2.GaussianBlur(bg, (0, 0), max(1.0, r / 3.0))
+    return cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _v34_photo_maps(bgr, radius, fast_bg=True):
+    """Pentru fotografii: (cerneala 0..255, contrast absolut, neutralitate 0..1)."""
+    norms, darks = [], []
+    for i in range(3):
+        ch = bgr[:, :, i]
+        bg = _v34_background(ch, radius, fast_bg)
+        norms.append(np.clip(ch.astype(np.float32) / np.maximum(bg, 1) * 255.0, 0, 255))
+        darks.append(bg.astype(np.float32) - ch.astype(np.float32))
+    ink = np.minimum(np.minimum(norms[0], norms[1]), norms[2])
+    dmax = np.maximum(np.maximum(darks[0], darks[1]), darks[2])
+    dmin = np.minimum(np.minimum(darks[0], darks[1]), darks[2])
+    return ink, dmax, np.clip(dmin, 0, None) / np.maximum(dmax, 1.0)
+
+
+def _v34_scan_maps(bgr):
+    """Pentru scanari deja curate: canalul cel mai LUMINOS + neutralitatea.
+
+    Un ghost roz e inchis pe verde/albastru dar deschis pe rosu, deci maximul il
+    lasa deschis. Cerneala neagra e inchisa pe toate, deci maximul ramane inchis.
+    """
+    mx = np.max(bgr, axis=2)
+    lo = np.min(bgr, axis=2).astype(np.float32)
+    return mx, (255.0 - mx) / np.maximum(255.0 - lo, 1.0)
+
+
+# ------------------------------------------------------------- deconvolutie
+def _v34_richardson_lucy(img, sigma, iters=20, damp=1e-3):
+    """Deconvolutie Richardson-Lucy cu pata gaussiana.
+
+    Porneste de la imaginea observata si o corecteaza iterativ: reimprastie
+    estimarea curenta, compara cu ce s-a masurat, ajusteaza. Converge la imaginea
+    care, imprastiata, ar da poza reala.
+
+    Pata fiind gaussiana, convolutia e separabila si simetrica, deci GaussianBlur
+    inlocuieste exact cele doua filtrari 2D - aceeasi matematica, de cateva ori
+    mai rapid (doua treceri 1D in loc de una 2D).
+
+    sigma ~ inaltimea literei / 16 e sigur; mai mult inseamna inele in jurul
+    literelor si textura de hartie amplificata.
+    """
+    observed = np.maximum(img.astype(np.float32), 0)
+    est = observed.copy()
+    tmp = np.empty_like(est)
+    for _ in range(iters):
+        cv2.GaussianBlur(est, (0, 0), sigma, dst=tmp, borderType=cv2.BORDER_REFLECT)
+        np.divide(observed, np.maximum(tmp, damp), out=tmp)
+        cv2.GaussianBlur(tmp, (0, 0), sigma, dst=tmp, borderType=cv2.BORDER_REFLECT)
+        est *= tmp
+        np.clip(est, 0, 255, out=est)
+    return est
+
+
+# --------------------------------------------------------- curatarea murdariei
+def _v34_text_block(anchors, th, gap_mult=2.0, min_run_mult=6.0, margin_mult=2.5,
+               quant=0.004, axes="x"):
+    """Latimea oglinzii de text, dedusa din randurile lungi.
+
+    Se unesc pe orizontala literele confirmate; doar sirurile mai lungi de 6
+    inaltimi de litera trec drept rand de text. Umbra de cotor si murdaria de pe
+    margini nu formeaza randuri, deci raman in afara.
+
+    Doar pe orizontala: pe verticala, un rand scurt de la baza paginii ar fi
+    taiat pe nedrept.
+    """
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (_v34_odd(th * gap_mult), 1))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        cv2.morphologyEx(anchors, cv2.MORPH_CLOSE, k), connectivity=8)
+    if n <= 1:
+        return None
+    lut = np.zeros(n, np.uint8)
+    lut[1:][stats[1:, cv2.CC_STAT_WIDTH] >= th * min_run_mult] = 1
+    rows = lut[labels]
+    if rows.sum() < 50 * th:
+        return None
+
+    def span(profile):
+        c = np.cumsum(profile) / profile.sum()
+        return int(np.searchsorted(c, quant)), int(np.searchsorted(c, 1 - quant))
+
+    m = int(th * margin_mult)
+    h, w = anchors.shape
+    y0, y1 = span(rows.sum(axis=1).astype(np.float64)) if "y" in axes else (0, h - 1)
+    x0, x1 = span(rows.sum(axis=0).astype(np.float64)) if "x" in axes else (0, w - 1)
+    box = np.zeros((h, w), np.uint8)
+    box[max(0, y0 - m):min(h, y1 + m + 1), max(0, x0 - m):min(w, x1 + m + 1)] = 255
+    return box
+
+
+def _v34_select_text(weak, seeds, cores, th, min_area_frac=0.025, glyph_h_frac=0.40,
+                glyph_a_frac=0.10, reach_mult=7.0, rise_mult=0.9, near_mult=1.6,
+                use_block=True, block_axes="x", require_core=False):
+    """Alege ce componente sunt text si sterge restul.
+
+    Ancore  = litere de marime normala cu samanta + liniile lungi (bare de
+              fractie, filetul de la antet).
+    Coridor = banda orizontala din jurul ancorelor, adica randul de text.
+              Formulele au spatii mari intre simboluri, de aceea raza e de 7
+              inaltimi de litera.
+    require_core = pe scanari curate cerneala reala e intotdeauna intunecata,
+              deci orice componenta fara miez intunecat e ghost de pe verso. Pe
+              fotografii textul palid poate sa n-aiba miez, si acolo il apara
+              doar coridorul randului.
+    """
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(weak, connectivity=8)
+    if n <= 1:
+        return weak
+    x, y, w, h, area = (stats[1:, i] for i in range(5))
+
+    seeded = np.bincount(labels[seeds > 0].ravel(), minlength=n)[1:] > 0
+    cored = np.bincount(labels[cores > 0].ravel(), minlength=n)[1:] > 0
+
+    is_line = (w >= 4 * th) | (h >= 4 * th)
+    is_glyph = (h >= glyph_h_frac * th) & (area >= glyph_a_frac * th * th)
+    if require_core:
+        # Pe scanari curate miezul intunecat e deja dovada ca e cerneala, deci el
+        # decide si cine deschide coridoare. Daca s-ar cere samanta MARE, literele
+        # dintr-o banda palida (cuta de hartie) ar avea miezuri prea subtiri, n-ar
+        # mai genera coridor, si randul s-ar taia brusc la o raza de coridor dupa
+        # ultima litera bine tiparita - exact ca in "care in cei 87 de ani".
+        is_line &= cored          # o dara lunga de umbra nu are miez intunecat
+        anchor = (cored & is_glyph) | is_line
+    else:
+        anchor = (seeded & is_glyph) | is_line
+
+    lut = np.zeros(n, np.uint8)
+    lut[1:][anchor] = 255
+    anchor_mask = lut[labels]
+
+    cy = np.clip(y + h // 2, 0, weak.shape[0] - 1)
+    cx = np.clip(x + w // 2, 0, weak.shape[1] - 1)
+
+    if use_block:
+        box = _v34_text_block(anchor_mask, th, axes=block_axes)
+        if box is not None:
+            anchor &= box[cy, cx] > 0
+            lut[:] = 0
+            lut[1:][anchor] = 255
+            anchor_mask = lut[labels]
+
+    far = cv2.dilate(anchor_mask, cv2.getStructuringElement(
+        cv2.MORPH_RECT, (_v34_odd(th * reach_mult), _v34_odd(th * rise_mult))))
+    close = cv2.dilate(anchor_mask, cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (_v34_odd(th * near_mult), _v34_odd(th * near_mult))))
+    in_far = far[cy, cx] > 0
+    in_close = close[cy, cx] > 0
+
+    min_area = max(3.0, min_area_frac * th * th)
+    # "tiny" = punct de i, virgula, diacritic, fir de praf. Barele lui "=" si "-"
+    # sunt late, deci nu intra aici si nu sunt obligate sa stea lipite de o litera.
+    tiny = (w <= 0.6 * th) & (h <= 0.6 * th)
+
+    keep = anchor
+    if require_core:
+        # pe scanari curate "cored" e deja o dovada tare (cerneala chiar neagra),
+        # deci e destul sa fie pe un rand de text. Altfel fragmentele de litera
+        # rupte de o cuta de hartie ar fi luate drept praf si sterse.
+        keep |= in_far & cored
+    else:
+        keep |= in_far & ~tiny & (seeded | is_glyph | (area >= min_area))
+        keep |= in_close & tiny & (area >= min_area)
+
+    out = np.zeros(n, np.uint8)
+    out[1:][keep] = 255
+    return out[labels]
+
+
+def _v34_render(binary, ratio, thicken=0.0, smooth=0.6, scale=1.0):
+    """`binary` e la scara de lucru; `ratio` = marimea ceruta / scara de lucru.
+
+    `thicken` e exprimat in pixeli ai imaginii ORIGINALE, deci grosimea vizuala
+    iese la fel si cand se lucreaza la 1x si cand se lucreaza la 2x.
+    """
+    out = binary
+    r = thicken * scale
+    if r >= 0.5:
+        out = cv2.dilate(out, cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (_v34_odd(2 * r + 1),) * 2))
+    if abs(ratio - 1.0) > 1e-6:
+        # INTER_AREA produce tonuri intermediare = antialiasing pe gratis
+        out = cv2.resize(out, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_AREA)
+    elif smooth:
+        out = cv2.GaussianBlur(out, (0, 0), smooth)
+    return np.clip(255 - out, 0, 255).astype(np.uint8)
+
+
+# ------------------------------------------------------------------- pipeline
+def _nou_v34_engine(img, scale=2.0, out_scale=1.0, deconv=True, deconv_iters=20,
+                deconv_sigma_frac=1 / 16.0, k_hi=0.25, k_lo=0.06, win_mult=1.6,
+                radius_mult=1.2, seed_area_frac=0.05, min_contrast=15,
+                min_neutral=0.35, scan_strong=0.62, scan_weak=1.35, thicken=0.75,
+                smooth=0.6, fast_bg=True, min_area_frac=0.025, reach_mult=7.0,
+                near_mult=1.6, block_axes="x", info=None):
+    """Returneaza grayscale: text negru pe fundal alb.
+
+    scale     - rezolutia de lucru la binarizare (2.0 = supersampling 2x)
+    out_scale - marimea fisierului de iesire fata de original (1.0 sau 2.0)
+    """
+    bgr = to_bgr(img)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    clean = _v34_is_clean_scan(gray)
+    if info is not None:
+        info["clean"] = clean
+
+    if clean:
+        # ---- scanare deja curata: prag strict, fara deconvolutie
+        raw, neutral = _v34_scan_maps(bgr)
+        ok = neutral >= min_neutral
+
+        def levels(w):
+            """Nivelul de referinta al cernelii: Otsu doar pe pixelii care nu sunt
+            hartie curata (altfel varful urias de alb trage pragul in sus)."""
+            w8 = np.clip(w, 0, 255).astype(np.uint8)
+            d = w8[w8 < 0.92 * np.percentile(w8, 95)]
+            if d.size <= 500:
+                return 128.0
+            r, _ = cv2.threshold(d.reshape(-1, 1), 0, 255,
+                                 cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            return float(r)
+
+        # pas 1: scara textului, pe imaginea bruta
+        th_native = _v34_estimate_text_height(
+            ((raw < scan_strong * levels(raw)) & ok).astype(np.uint8) * 255)
+
+        # pas 2: si o scanare "curata" poate avea o cuta de hartie - o banda lata
+        # in care hartia e mai inchisa intr-o parte si mai deschisa in cealalta.
+        # Un prag global o transforma in dara neagra pe o parte si mananca litere
+        # pe cealalta. Normalizarea la fundal aplatizeaza cuta inainte de prag.
+        bg = np.maximum(_v34_background(raw, max(15, th_native * radius_mult), fast_bg), 1)
+        work = np.clip(raw.astype(np.float32) / bg.astype(np.float32) * 255.0, 0, 255)
+        ref = levels(work)
+        t_hi, t_lo = scan_strong * ref, scan_weak * ref
+        th = th_native * scale
+
+        # Miezurile se calculeaza INTOTDEAUNA la rezolutia nativa: la marire,
+        # pixelii de iesire nu cad exact peste cei de intrare, deci interpolarea
+        # amesteca un miez intunecat de 1 px cu vecinii albi si acesta se pierde.
+        # O masca binara, in schimb, se mareste fara pierdere.
+        cores = ((work < t_hi) & ok).astype(np.uint8) * 255
+        if scale != 1.0:
+            work = cv2.resize(work, None, fx=scale, fy=scale,
+                              interpolation=cv2.INTER_LANCZOS4)
+            ok = cv2.resize(ok.astype(np.uint8), None, fx=scale, fy=scale,
+                            interpolation=cv2.INTER_NEAREST) > 0
+            cores = cv2.resize(cores, None, fx=scale, fy=scale,
+                               interpolation=cv2.INTER_NEAREST)
+        weak = ((work < t_lo) & ok).astype(np.uint8) * 255
+    else:
+        # ---- fotografie de pagina: tot lantul
+        rough = max(15, gray.shape[0] // 80)
+        g0 = _v34_photo_maps(bgr, rough, fast_bg)[0].astype(np.uint8)
+        otsu, _ = cv2.threshold(g0, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        th_native = _v34_estimate_text_height((g0 < otsu).astype(np.uint8) * 255)
+
+        ink, contrast, neutral = _v34_photo_maps(bgr, max(15, th_native * radius_mult),
+                                            fast_bg)
+        ink = cv2.medianBlur(ink.astype(np.uint8), 3).astype(np.float32)
+
+        if deconv and deconv_iters > 0:
+            sigma = th_native * deconv_sigma_frac
+            if sigma > 0.4:
+                ink = _v34_richardson_lucy(ink, sigma, deconv_iters)
+
+        ok = (contrast >= min_contrast) & (neutral >= min_neutral)
+        th = th_native * scale
+        if scale != 1.0:
+            ink = cv2.resize(ink, None, fx=scale, fy=scale,
+                             interpolation=cv2.INTER_LANCZOS4)
+            ok = cv2.resize(ok.astype(np.uint8), None, fx=scale, fy=scale,
+                            interpolation=cv2.INTER_NEAREST) > 0
+        g = np.clip(ink, 0, 255).astype(np.uint8)
+        gf = g.astype(np.float32)
+        window = _v34_odd(th * win_mult)
+        weak = ((gf < _v34_sauvola_threshold(g, window, k_lo)) & ok).astype(np.uint8) * 255
+        cores = ((gf < _v34_sauvola_threshold(g, window, k_hi)) & ok).astype(np.uint8) * 255
+
+    # semintele = miezurile destul de mari ca sa genereze un rand (praful, nu)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cores, connectivity=8)
+    lut = np.zeros(n, np.uint8)
+    lut[1:][stats[1:, cv2.CC_STAT_AREA] >= seed_area_frac * th * th] = 255
+    seeds = lut[labels]
+
+    binary = _v34_select_text(weak, seeds, cores, th, min_area_frac=min_area_frac,
+                         reach_mult=reach_mult, near_mult=near_mult,
+                         block_axes=block_axes, require_core=clean)
+    return _v34_render(binary, out_scale / scale, thicken=thicken, smooth=smooth,
+                  scale=scale)
+
+
+def proc_nou_v3(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Nou V.3 - identic cu original_scripts/Nou V3.py, presetul "curat"."""
+    return _nou_v34_engine(img, scale=1.0, out_scale=1.0, deconv=False)
+
+
+def proc_nou_v4(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Nou V.4 - original_scripts/Nou V4.py, presetul "clar".
+
+    Deconvolutie + binarizare la 2x, dar iesirea ramane la marimea imaginii de
+    intrare. Pentru fisier la rezolutie dubla foloseste scriptul standalone cu
+    presetul "clar2x".
+    """
+    return _nou_v34_engine(img, scale=2.0, out_scale=1.0, deconv=True)
+
+
+_NOU_V5_MODULE = None
+_NOU_V6_MODULE = None
+_NOU_V7_MODULE = None
+
+
+def proc_nou_v5(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """V2 curat + completari V5 limitate la vecinatatea textului confirmat."""
+    global _NOU_V5_MODULE
+    if _NOU_V5_MODULE is None:
+        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V5.py"
+        spec = importlib.util.spec_from_file_location("_nou_v5_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul Nou V.5: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _NOU_V5_MODULE = module
+    v5 = _NOU_V5_MODULE.process(img, thicken=1)
+
+    # V2 este foarte bun la respingerea punctelor produse de umbre, dar poate
+    # pierde fragmente palide. Il folosim drept ancora: V5 are voie sa adauge
+    # cerneala numai la maximum 3 pixeli de textul confirmat de V2. In acest
+    # fel V5 nu poate reintroduce puncte izolate intre litere/randuri.
+    v2 = proc_nou_v2(img, filepath)
+    v2_ink = (v2 < 128).astype(np.uint8)
+    v5_ink = (v5 < 128).astype(np.uint8)
+    support = cv2.dilate(
+        v2_ink,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+        iterations=1,
+    )
+    combined = v2_ink | (v5_ink & support)
+    return 255 - combined * 255
+
+
+def proc_nou_v6(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """V5 garantat integral + deconvolutie si supersampling V6 la 1.8x."""
+    global _NOU_V6_MODULE
+    if _NOU_V6_MODULE is None:
+        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V6.py"
+        spec = importlib.util.spec_from_file_location("_nou_v6_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul Nou V.6: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _NOU_V6_MODULE = module
+    v6 = _NOU_V6_MODULE.process(img, scale=1.8, partner=None)
+
+    # Regula de siguranta: V6 nu are voie sa piarda niciun caracter pe care
+    # filtrul V5 il reda deja corect. Marim masca V5 cu nearest-neighbor si o
+    # unim cu completarile V6. Este important mai ales pentru sursele alb-negru.
+    v5 = proc_nou_v5(img, filepath)
+    v5_ink = cv2.resize(
+        (v5 < 128).astype(np.uint8),
+        (v6.shape[1], v6.shape[0]),
+        interpolation=cv2.INTER_NEAREST,
+    )
+    v6_ink = (v6 < 128).astype(np.uint8)
+    return 255 - (v5_ink | v6_ink) * 255
+
+
+def proc_nou_v7(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """V6 complet + eliminarea contextuala a prafului dintre randuri."""
+    global _NOU_V7_MODULE
+    if _NOU_V7_MODULE is None:
+        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V7.py"
+        spec = importlib.util.spec_from_file_location("_nou_v7_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul Nou V.7: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _NOU_V7_MODULE = module
+    return _NOU_V7_MODULE.process_from_v6(proc_nou_v6(img, filepath))
 
 
 # Registrul filtrelor (cheia = id intern, value = label scurt, descriere, functie, has_pdf, jpeg_quality, group)
@@ -904,6 +1371,26 @@ FILTERS = {
         "fn": proc_nou_v2,
         "make_pdf": False,
         "jpeg_quality": 92,
+        "group": "Shadows & Linii",
+    },
+    "nou_v5": {
+        "label": "Nou V.5",
+        "desc": "Text negru pe alb perfect pentru pagini cu umbre, valuri,\n"
+                "pete colorate si text palid. Pastreaza literele fine si\n"
+                "ingroasa moderat textul.",
+        "fn": proc_nou_v5,
+        "make_pdf": False,
+        "jpeg_quality": 92,
+        "group": "Shadows & Linii",
+    },
+    "nou_v7": {
+        "label": "Nou V.7",
+        "desc": "V.6 + analiza contextuala a randurilor si formulelor.\n"
+                "Pastreaza indicii/exponentii apropiati de text si elimina\n"
+                "mai multe puncte izolate din spatiile goale.",
+        "fn": proc_nou_v7,
+        "make_pdf": False,
+        "jpeg_quality": 95,
         "group": "Shadows & Linii",
     },
     "fundal_negru": {
