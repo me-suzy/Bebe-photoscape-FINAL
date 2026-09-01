@@ -18,6 +18,7 @@ from typing import Optional
 
 import cv2
 import numpy as np
+from PIL import Image
 
 
 # ============================================================
@@ -1232,6 +1233,9 @@ def proc_nou_v4(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
 _NOU_V5_MODULE = None
 _NOU_V6_MODULE = None
 _NOU_V7_MODULE = None
+_NOU_V8_MODULE = None
+_NOU_V9_MODULE = None
+_NOU_V10_MODULE = None
 
 
 def proc_nou_v5(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
@@ -1301,6 +1305,81 @@ def proc_nou_v7(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
         spec.loader.exec_module(module)
         _NOU_V7_MODULE = module
     return _NOU_V7_MODULE.process_from_v6(proc_nou_v6(img, filepath))
+
+
+def proc_nou_v8(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Restaurare independenta la 3x pentru fotografii cu text foarte mic."""
+    global _NOU_V8_MODULE
+    if _NOU_V8_MODULE is None:
+        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V8.py"
+        spec = importlib.util.spec_from_file_location("_nou_v8_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul Nou V.8: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _NOU_V8_MODULE = module
+    return _NOU_V8_MODULE.process(img, scale=3.0, sensitivity=0.16)
+
+
+def proc_nou_v9(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Fotografie de carte -> pagini separate, indreptate, decupate si marite 3x."""
+    global _NOU_V9_MODULE
+    if _NOU_V9_MODULE is None:
+        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V9.py"
+        spec = importlib.util.spec_from_file_location("_nou_v9_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul Nou V.9: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _NOU_V9_MODULE = module
+    pages = _NOU_V9_MODULE.process(img, zoom=4.0, final=3.0, sensitivity=0.20)
+    return _stack_pages_vertically(pages)
+
+
+def proc_nou_v10(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Restaurare statistica 3x pentru fotografii de carte cu text fin."""
+    global _NOU_V10_MODULE
+    if _NOU_V10_MODULE is None:
+        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V10.py"
+        spec = importlib.util.spec_from_file_location("_nou_v10_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul Nou V.10: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _NOU_V10_MODULE = module
+
+    # Aplicatia furnizeaza BGR; V10 standalone citeste imagini PIL in RGB.
+    if img.ndim == 2:
+        pil_input = Image.fromarray(img)
+    else:
+        pil_input = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    result, _stats = _NOU_V10_MODULE.process(pil_input, scale=3.0, preset="auto")
+    return result
+
+
+def _stack_pages_vertically(pages: list) -> np.ndarray:
+    """V9 poate intoarce doua pagini (stanga/dreapta). Aplicatia lucreaza cu o
+    singura imagine per fisier, deci le punem una sub alta, pe latimea maxima,
+    cu o banda alba intre ele. Asa fiecare pagina ocupa toata latimea si litera
+    ramane de circa 3 ori mai mare decat in fotografia initiala."""
+    pages = [p for p in pages if p is not None and p.size]
+    if not pages:
+        raise RuntimeError("Filtrul Nou V.9 nu a produs nicio pagina.")
+    pages = [p if p.ndim == 2 else cv2.cvtColor(p, cv2.COLOR_BGR2GRAY) for p in pages]
+    if len(pages) == 1:
+        return pages[0]
+    width = max(p.shape[1] for p in pages)
+    padded = []
+    for i, page in enumerate(pages):
+        pad = width - page.shape[1]
+        left = pad // 2
+        if pad:
+            page = cv2.copyMakeBorder(page, 0, 0, left, pad - left,
+                                      cv2.BORDER_CONSTANT, value=255)
+        if i:
+            padded.append(np.full((max(8, width // 120), width), 255, np.uint8))
+        padded.append(page)
+    return np.vstack(padded)
 
 
 # Registrul filtrelor (cheia = id intern, value = label scurt, descriere, functie, has_pdf, jpeg_quality, group)
@@ -1392,6 +1471,43 @@ FILTERS = {
         "make_pdf": False,
         "jpeg_quality": 95,
         "group": "Shadows & Linii",
+    },
+    "nou_v8": {
+        "label": "Nou V.8",
+        "desc": "Pentru fotografii de carte cu litere foarte mici.\n"
+                "Normalizeaza umbrele, mareste 3x cu Lanczos si aplica\n"
+                "prag local dupa marire pentru a pastra caracterele fine.",
+        "fn": proc_nou_v8,
+        "make_pdf": False,
+        "jpeg_quality": 95,
+        "group": "Shadows & Linii",
+        "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V8.py"),
+        "source_name": "Nou V8",
+    },
+    "nou_v9": {
+        "label": "Nou V.9",
+        "desc": "Pentru fotografii de carte cu doua pagini in cadru.\n"
+                "Izoleaza hartia (fara maini/masa), taie la cotor, indreapta\n"
+                "randurile, decupeaza marginile si mareste 3x (via 4x).\n"
+                "Iesire gri (nu binarizeaza) - mai lizibila pe foto neclare.",
+        "fn": proc_nou_v9,
+        "make_pdf": False,
+        "jpeg_quality": 95,
+        "group": "Shadows & Linii",
+        "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V9.py"),
+        "source_name": "Nou V9",
+    },
+    "nou_v10": {
+        "label": "Nou V.10",
+        "desc": "Pentru fotografii de carte cu text fin si iluminare neuniforma.\n"
+                "Analizeaza statistic contrastul, normalizeaza hartia si\n"
+                "mareste 3x cu prag adaptiv pentru litere clare.",
+        "fn": proc_nou_v10,
+        "make_pdf": False,
+        "jpeg_quality": 95,
+        "group": "Shadows & Linii",
+        "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V10.py"),
+        "source_name": "Nou V10",
     },
     "fundal_negru": {
         "label": "Fundal Negru",

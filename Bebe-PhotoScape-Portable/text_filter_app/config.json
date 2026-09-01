@@ -1,8 +1,14 @@
 {
   "last_folder": "G:\\Colectia EMINESCIANA",
   "text_color": [
-    45,
-    88,
-    22
+    0,
+    0,
+    0
+  ],
+  "blur_filter": "gaussian_7",
+  "bg_color": [
+    205,
+    250,
+    255
   ]
 }

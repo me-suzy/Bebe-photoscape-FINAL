@@ -231,6 +231,43 @@ def _apply_bg_color_to_array(img: np.ndarray, bg_color: tuple) -> np.ndarray:
     return _apply_colors_to_array(img, bg_color, (0, 0, 0))
 
 
+BLUR_FILTERS = {
+    "none": "Fara blur (default)",
+    "gaussian_3": "Gaussian fin (3 x 3)",
+    "gaussian_5": "Gaussian mediu (5 x 5)",
+    "gaussian_7": "Gaussian puternic (7 x 7)",
+    "median_3": "Median (3 x 3)",
+    "median_5": "Median (5 x 5)",
+    "bilateral": "Bilateral (pastreaza marginile)",
+    "box_3": "Box blur (3 x 3)",
+    "horizontal": "Blur orizontal",
+    "vertical": "Blur vertical",
+}
+
+
+def _apply_blur_filter(img: np.ndarray, blur_id: str = "none") -> np.ndarray:
+    """Aplica filtrul blur selectat; pastreaza dimensiunile si canalele."""
+    if blur_id == "gaussian_3":
+        return cv2.GaussianBlur(img, (3, 3), 0)
+    if blur_id == "gaussian_5":
+        return cv2.GaussianBlur(img, (5, 5), 0)
+    if blur_id == "gaussian_7":
+        return cv2.GaussianBlur(img, (7, 7), 0)
+    if blur_id == "median_3":
+        return cv2.medianBlur(img, 3)
+    if blur_id == "median_5":
+        return cv2.medianBlur(img, 5)
+    if blur_id == "bilateral":
+        return cv2.bilateralFilter(img, 7, 45, 45)
+    if blur_id == "box_3":
+        return cv2.blur(img, (3, 3))
+    if blur_id == "horizontal":
+        return cv2.blur(img, (5, 1))
+    if blur_id == "vertical":
+        return cv2.blur(img, (1, 5))
+    return img
+
+
 def _template_log_text(
     spec: dict,
     filter_id: str,
@@ -238,6 +275,7 @@ def _template_log_text(
     mode: str,
     bg_color: tuple,
     text_color: tuple = (0, 0, 0),
+    blur_filter: str = "none",
     files_total: int = 0,
     files_saved: int = 0,
     current_file: Optional[Path] = None,
@@ -257,6 +295,7 @@ def _template_log_text(
         f"Calitate JPG: {jpeg_quality}",
         f"Fundal BGR: {bg_color}",
         f"Text BGR: {text_color}",
+        f"Blur: {BLUR_FILTERS.get(blur_filter, blur_filter)}",
     ]
     if spec.get("source_path"):
         lines.append(f"Fisier template: {spec['source_path']}")
@@ -305,13 +344,15 @@ def _ocr_text_blocks(result) -> tuple[str, str, str, int]:
 class BatchSaveWorker(QRunnable):
     def __init__(self, files: list[Path], output_dir: Path, filter_id: str,
                  bg_color: tuple = (255, 255, 255),
-                 text_color: tuple = (0, 0, 0)):
+                 text_color: tuple = (0, 0, 0),
+                 blur_filter: str = "none"):
         super().__init__()
         self.files = files
         self.output_dir = output_dir
         self.filter_id = filter_id
         self.bg_color = bg_color
         self.text_color = text_color
+        self.blur_filter = blur_filter
         self.signals = BatchSignals()
 
     @pyqtSlot()
@@ -334,6 +375,7 @@ class BatchSaveWorker(QRunnable):
                 result = fn(img, f)
                 # Aplicam culoarea de fundal aleasa
                 result = _apply_colors_to_array(result, self.bg_color, self.text_color)
+                result = _apply_blur_filter(result, self.blur_filter)
                 # Salvam ca JPG cu compresie moderata
                 out_jpg = self.output_dir / (f.stem + ".jpg")
                 imwrite_unicode(out_jpg, result, [cv2.IMWRITE_JPEG_QUALITY, jpeg_q])
@@ -363,6 +405,7 @@ class BatchSaveWorker(QRunnable):
                 mode="toate imaginile",
                 bg_color=self.bg_color,
                 text_color=self.text_color,
+                blur_filter=self.blur_filter,
                 files_total=total,
                 files_saved=len(jpg_paths),
                 pdf_path=pdf_path,
@@ -555,6 +598,56 @@ class TextColorPicker(QToolButton):
         self._set_swatch((r, g, b))
 
 
+class BlurFilterPicker(QToolButton):
+    """Buton patrat cu lista filtrelor blur aplicate rezultatului final."""
+
+    filter_selected = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(28, 28)
+        self.setToolTip("Alege un filtru blur pentru preview si salvare")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setPopupMode(QToolButton.InstantPopup)
+        self.setText("B")
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background:#2b2b2b; color:#ddd; border:1px solid #555; padding:4px; }"
+            "QMenu::item { padding:6px 18px; border-radius:3px; }"
+            "QMenu::item:selected { background:#1565c0; color:white; }"
+        )
+        self._actions = {}
+        for blur_id, name in BLUR_FILTERS.items():
+            action = QAction(name, menu)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda _checked, selected=blur_id: self._on_pick(selected)
+            )
+            menu.addAction(action)
+            self._actions[blur_id] = action
+        self.setMenu(menu)
+        self.setStyleSheet(
+            "QToolButton { background:#555; color:white; font-weight:bold;"
+            " border:2px solid #888; border-radius:4px; }"
+            "QToolButton:hover { border:2px solid #fff; }"
+            "QToolButton::menu-indicator { image:none; width:0; }"
+        )
+        self.set_filter("none")
+
+    def _on_pick(self, blur_id: str):
+        self.set_filter(blur_id)
+        self.filter_selected.emit(blur_id)
+
+    def set_filter(self, blur_id: str):
+        if blur_id not in BLUR_FILTERS:
+            blur_id = "none"
+        for key, action in self._actions.items():
+            action.setChecked(key == blur_id)
+        active = blur_id != "none"
+        self.setText("B" if not active else "B+")
+        self.setToolTip(f"Blur: {BLUR_FILTERS[blur_id]}")
+
+
 # ============================================================
 # Widget pentru thumbnails
 # ============================================================
@@ -724,6 +817,9 @@ class MainWindow(QWidget):
         self.current_processed: Optional[np.ndarray] = None
         self.current_filter_id: Optional[str] = None
         self.current_ocr_mode: Optional[str] = None
+        # Modul "vezi original" e lipicios, la fel ca filtrele: ramane activ si
+        # cand trecem pe alta imagine, pana cand apasam un buton de filtru.
+        self.view_original: bool = False
         self.active_filter_btn: Optional[QPushButton] = None
         self.photoscape_filter_ids = list(PHOTOSCAPE_FILTER_IDS)
         self.preview_source_img: Optional[np.ndarray] = None
@@ -731,6 +827,9 @@ class MainWindow(QWidget):
         # Culori BGR memorate intre sesiuni.
         self.bg_color: tuple = tuple(self.cfg.get("bg_color", [255, 255, 255]))
         self.text_color: tuple = tuple(self.cfg.get("text_color", [0, 0, 0]))
+        self.blur_filter: str = self.cfg.get("blur_filter", "none")
+        if self.blur_filter not in BLUR_FILTERS:
+            self.blur_filter = "none"
 
         self._build_ui()
         self._wire()
@@ -773,8 +872,25 @@ class MainWindow(QWidget):
             "QPushButton:pressed { background:#d35400; }"
             "QPushButton:disabled { background:#555; color:#999; }"
         )
+        self.btn_refresh = QPushButton("  Refresh")
+        self.btn_refresh.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
+        self.btn_refresh.setIconSize(QSize(20, 20))
+        self.btn_refresh.setMinimumHeight(36)
+        self.btn_refresh.setCursor(Qt.PointingHandCursor)
+        self.btn_refresh.setToolTip("Reincarca imaginile din ultimul folder (F5)")
+        self.btn_refresh.setShortcut("F5")
+        self.btn_refresh.setStyleSheet(
+            "QPushButton {"
+            "  background:#00897b; color:white; font-weight:bold;"
+            "  border:none; border-radius:5px; padding:4px 16px;"
+            "}"
+            "QPushButton:hover { background:#00a896; }"
+            "QPushButton:pressed { background:#00695c; }"
+            "QPushButton:disabled { background:#555; color:#999; }"
+        )
         top.addWidget(folder_lbl)
         top.addWidget(self.folder_label, 1)
+        top.addWidget(self.btn_refresh)
         top.addWidget(self.btn_choose)
         top_w = QWidget()
         top_w.setLayout(top)
@@ -831,9 +947,13 @@ class MainWindow(QWidget):
         self.text_picker = TextColorPicker()
         self.text_picker.set_bgr(self.text_color)
         self.text_picker.color_selected.connect(self._on_text_color_change)
+        self.blur_picker = BlurFilterPicker()
+        self.blur_picker.set_filter(self.blur_filter)
+        self.blur_picker.filter_selected.connect(self._on_blur_filter_change)
         title_row.addWidget(right_title, 1)
         title_row.addWidget(self.bg_picker)
         title_row.addWidget(self.text_picker)
+        title_row.addWidget(self.blur_picker)
         title_w = QWidget()
         title_w.setLayout(title_row)
         title_w.setStyleSheet("background:#1f1f1f;")
@@ -1086,6 +1206,7 @@ class MainWindow(QWidget):
 
     def _wire(self):
         self.btn_choose.clicked.connect(self.choose_folder)
+        self.btn_refresh.clicked.connect(self.refresh_folder)
         self.thumbs.currentItemChanged.connect(self._on_thumb_change)
         self.thumbs.itemsDeleted.connect(self._on_thumbs_deleted)
         self.thumbs.orderChanged.connect(self._on_thumbs_order_changed)
@@ -1124,6 +1245,28 @@ class MainWindow(QWidget):
         if folder:
             self.set_folder(Path(folder))
 
+    def refresh_folder(self):
+        """Reincarca folderul curent sau ultimul folder memorat."""
+        folder = self.current_folder
+        if folder is None:
+            saved = self.cfg.get("last_folder")
+            folder = Path(saved) if saved else None
+        if folder is None or not folder.is_dir():
+            self.status.setText("Nu exista un folder anterior valid pentru Refresh")
+            return
+
+        selected_path = None
+        current_item = self.thumbs.currentItem()
+        if current_item is not None:
+            selected_path = Path(current_item.data(Qt.UserRole))
+
+        self.set_folder(folder)
+        if selected_path is not None:
+            restored = self.thumbs.item_for_path(selected_path)
+            if restored is not None:
+                self.thumbs.setCurrentItem(restored)
+        self.status.setText(f"Refresh: {self.thumbs.count()} imagini in folder")
+
     def set_folder(self, folder: Path):
         self.current_folder = folder
         self.folder_label.setText(str(folder))
@@ -1145,6 +1288,9 @@ class MainWindow(QWidget):
 
     def _load_thumbnails(self, files: list[Path]):
         from PyQt5.QtCore import QTimer
+        old_timer = getattr(self, "_thumb_timer", None)
+        if old_timer is not None:
+            old_timer.stop()
         self._thumb_queue = list(enumerate(files))
         self._thumb_timer = QTimer(self)
         self._thumb_timer.timeout.connect(self._load_next_thumb)
@@ -1222,24 +1368,32 @@ class MainWindow(QWidget):
         self.current_file = path
         self.current_original = img
         self.current_processed = None
-        # Filtrul activ ramane "lipit": daca exista unul, il re-aplicam pe noua imagine.
-        # Daca nu, aratam originalul.
-        if self.current_filter_id is not None:
+        # Modul de vizualizare ramane "lipit" cand schimbam imaginea:
+        #  - "Vezi original" activ -> aratam originalul si pe imaginea noua;
+        #  - altfel, daca exista un filtru activ, il re-aplicam.
+        if self.view_original:
+            suffix = " (filtru pastrat)" if self.current_filter_id else ""
+            self._show_image(img, label=f"Original - {path.name}{suffix}")
+            self.btn_save_one.setEnabled(False)
+        elif self.current_filter_id is not None:
             self.apply_filter(self.current_filter_id)
         else:
             self._show_image(img, label=f"Original - {path.name}")
             self.btn_save_one.setEnabled(False)
 
     def show_original(self):
-        """Vizualizare temporara a originalului. Nu sterge filtrul activ —
-        click pe alta imagine sau pe acelasi buton de filtru reaplica filtrul."""
+        """Trece in modul "vezi original" si ramane acolo si pentru imaginile
+        urmatoare. Filtrul activ nu se sterge — click pe butonul unui filtru
+        iese din mod si reaplica filtrul."""
         if self.current_original is None:
             self.btn_original.setChecked(False)
             return
+        self.view_original = True
+        # Ramane evidentiat doar "Vezi original"; butonul filtrului se stinge.
+        self._set_active_filter_button(self.current_filter_id)
         name = self.current_file.name if self.current_file else ""
         suffix = " (filtru pastrat)" if self.current_filter_id else ""
         self._show_image(self.current_original, label=f"Original - {name}{suffix}")
-        self.btn_original.setChecked(True)  # vizual ROSU dupa click
         self.btn_save_one.setEnabled(self.current_processed is not None)
 
     def show_more_filters(self):
@@ -1286,7 +1440,8 @@ class MainWindow(QWidget):
             btn = QPushButton(spec["label"])
             btn.setMinimumHeight(42)
             btn.setToolTip(spec.get("desc", ""))
-            btn.setStyleSheet(self._model_btn_style(self.current_filter_id == fid))
+            btn.setStyleSheet(self._model_btn_style(
+                not self.view_original and self.current_filter_id == fid))
             btn.clicked.connect(
                 lambda _checked=False, fid=fid, dlg=dialog: self._choose_more_filter(fid, dlg)
             )
@@ -1382,8 +1537,9 @@ class MainWindow(QWidget):
         self.status.setText(f"Zoom preview: {int(round(self.preview_zoom * 100))}%")
 
     def _apply_bg_color(self, img: np.ndarray) -> np.ndarray:
-        """Aplica impreuna culorile selectate pentru fundal si text."""
-        return _apply_colors_to_array(img, self.bg_color, self.text_color)
+        """Aplica impreuna culorile si filtrul blur selectat."""
+        colored = _apply_colors_to_array(img, self.bg_color, self.text_color)
+        return _apply_blur_filter(colored, self.blur_filter)
 
     def _on_bg_color_change(self, bgr: tuple):
         """Apelat cand utilizatorul alege o nuanta noua de fundal."""
@@ -1391,7 +1547,7 @@ class MainWindow(QWidget):
         self.cfg["bg_color"] = list(bgr)
         save_config(self.cfg)
         # Re-display preview-ul curent cu noua culoare
-        if self.current_processed is not None:
+        if self.current_processed is not None and not self.view_original:
             spec = FILTERS.get(self.current_filter_id, {})
             label = spec.get("label", "")
             name = self.current_file.name if self.current_file else ""
@@ -1407,7 +1563,7 @@ class MainWindow(QWidget):
         self.text_color = bgr
         self.cfg["text_color"] = list(bgr)
         save_config(self.cfg)
-        if self.current_processed is not None:
+        if self.current_processed is not None and not self.view_original:
             spec = FILTERS.get(self.current_filter_id, {})
             label = spec.get("label", "")
             name = self.current_file.name if self.current_file else ""
@@ -1415,7 +1571,27 @@ class MainWindow(QWidget):
                              label=f"Preview '{label}' - {name}")
         self.status.setText(f"Text: BGR {self.text_color}")
 
+    def _on_blur_filter_change(self, blur_id: str):
+        """Schimba imediat blurul in preview si la salvarile viitoare."""
+        if blur_id not in BLUR_FILTERS:
+            blur_id = "none"
+        self.blur_filter = blur_id
+        self.cfg["blur_filter"] = blur_id
+        save_config(self.cfg)
+        if self.current_processed is not None and not self.view_original:
+            spec = FILTERS.get(self.current_filter_id, {})
+            label = spec.get("label", "")
+            name = self.current_file.name if self.current_file else ""
+            self._show_image(self._apply_bg_color(self.current_processed),
+                             label=f"Preview '{label}' - {name}")
+        self.status.setText(f"Blur: {BLUR_FILTERS[blur_id]}")
+
     def _set_active_filter_button(self, fid: Optional[str]):
+        """Evidentiaza UN SINGUR buton: fie filtrul activ, fie 'Vezi original'.
+        In modul original filtrul ramane memorat (pentru Save All), dar butonul
+        lui revine la aspectul normal."""
+        if self.view_original:
+            fid = None
         for f, btn in self.filter_buttons.items():
             active = f == fid
             btn.setChecked(active)
@@ -1423,6 +1599,7 @@ class MainWindow(QWidget):
         more_active = fid in self.photoscape_filter_ids if fid else False
         self.btn_more.setChecked(more_active)
         self.btn_more.setStyleSheet(self._more_btn_style(more_active))
+        self.btn_original.setChecked(self.view_original)
 
     # ---------- OCR jumatate sus/jos ----------
     def run_half_ocr(self, mode: str):
@@ -1432,6 +1609,7 @@ class MainWindow(QWidget):
         self.current_filter_id = None
         self.current_processed = None
         self.current_ocr_mode = mode
+        self.view_original = False  # iesim din modul "vezi original"
         self._set_active_filter_button(None)
         self.btn_save_one.setEnabled(False)
         self.btn_save_all.setEnabled(bool(self.thumbs.files()))
@@ -1514,8 +1692,8 @@ class MainWindow(QWidget):
 
         spec = FILTERS[filter_id]
         self.current_ocr_mode = None
+        self.view_original = False  # iesim din modul "vezi original"
         self._set_active_filter_button(filter_id)
-        self.btn_original.setChecked(False)  # iesim din modul "vezi original"
         self.current_filter_id = filter_id
         self.right_info.setText(spec["desc"])
         self.status.setText(f"Procesez cu '{spec['label']}'... astept...")
@@ -1528,6 +1706,7 @@ class MainWindow(QWidget):
 
     def _set_busy(self, busy: bool):
         self.btn_choose.setEnabled(not busy)
+        self.btn_refresh.setEnabled(not busy)
         self.thumbs.setEnabled(not busy)
         for btn in self.filter_buttons.values():
             btn.setEnabled(not busy)
@@ -1580,6 +1759,7 @@ class MainWindow(QWidget):
             mode="imagine curenta",
             bg_color=self.bg_color,
             text_color=self.text_color,
+            blur_filter=self.blur_filter,
             current_file=self.current_file,
             output_file=out_jpg,
             jpeg_quality=jpeg_q,
@@ -1613,6 +1793,7 @@ class MainWindow(QWidget):
         out_dir = self.current_folder / "Output"
         worker = BatchSaveWorker(
             files, out_dir, self.current_filter_id, self.bg_color, self.text_color,
+            self.blur_filter,
         )
         worker.signals.progress.connect(self._on_batch_progress)
         worker.signals.done.connect(self._on_batch_done)
