@@ -5,7 +5,7 @@
     0,
     0
   ],
-  "blur_filter": "gaussian_7",
+  "blur_filter": "none",
   "bg_color": [
     205,
     250,

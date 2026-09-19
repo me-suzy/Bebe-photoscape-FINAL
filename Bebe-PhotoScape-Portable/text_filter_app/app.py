@@ -29,7 +29,7 @@ from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QAction, QAbstractItemView, QApplication, QFileDialog, QFileSystemModel,
     QFrame, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
-    QMenu, QMessageBox, QDialog, QGridLayout, QProgressBar, QPushButton,
+    QComboBox, QMenu, QMessageBox, QDialog, QGridLayout, QProgressBar, QPushButton,
     QScrollArea, QSizePolicy, QSplitter, QStyle, QToolButton, QTreeView,
     QVBoxLayout, QWidget,
 )
@@ -176,11 +176,17 @@ class ProcessWorker(QRunnable):
 
     @pyqtSlot()
     def run(self):
+        temporary: Optional[Path] = None
         try:
             fn = FILTERS[self.filter_id]["fn"]
             result = fn(self.img, self.filepath)
             self.signals.finished.emit(result, self.filter_id)
         except Exception:
+            if temporary is not None and temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
             self.signals.error.emit(traceback.format_exc())
 
 
@@ -339,6 +345,58 @@ def _ocr_text_blocks(result) -> tuple[str, str, str, int]:
     if text and text != filtered_text:
         saved_text += "\n\nText brut OCR:\n" + text
     return saved_text.rstrip() + "\n", filtered_text, text, hidden_lines
+
+
+class RotateSignals(QObject):
+    progress = pyqtSignal(int, int, str)
+    done = pyqtSignal(list)
+    error = pyqtSignal(str)
+
+
+class RotateWorker(QRunnable):
+    """Roteste fizic imaginile selectate, fara a atinge originalul pana cand
+    noul fisier a fost scris complet intr-un fisier temporar."""
+
+    def __init__(self, files: list[Path], degrees: int):
+        super().__init__()
+        self.files = files
+        self.degrees = degrees
+        self.signals = RotateSignals()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            rotation_code = {
+                90: cv2.ROTATE_90_CLOCKWISE,
+                -90: cv2.ROTATE_90_COUNTERCLOCKWISE,
+                180: cv2.ROTATE_180,
+            }.get(self.degrees)
+            if rotation_code is None:
+                raise ValueError(f"Unghi de rotire neacceptat: {self.degrees}")
+
+            rotated_paths: list[Path] = []
+            total = len(self.files)
+            for index, source in enumerate(self.files, 1):
+                self.signals.progress.emit(index, total, source.name)
+                image = imread_unicode(source)
+                if image is None:
+                    raise RuntimeError(f"Nu pot citi imaginea: {source}")
+
+                rotated = cv2.rotate(image, rotation_code)
+                temporary = source.with_name(f"{source.stem}.__rotire_temporara__{source.suffix}")
+                params = (
+                    [cv2.IMWRITE_JPEG_QUALITY, 100]
+                    if source.suffix.lower() in {".jpg", ".jpeg"}
+                    else []
+                )
+                if not imwrite_unicode(temporary, rotated, params):
+                    raise RuntimeError(f"Nu pot scrie imaginea rotita: {temporary}")
+                temporary.replace(source)
+                rotated_paths.append(source)
+
+            self.signals.done.emit(rotated_paths)
+        except Exception:
+            self.signals.error.emit(traceback.format_exc())
 
 
 class BatchSaveWorker(QRunnable):
@@ -824,6 +882,7 @@ class MainWindow(QWidget):
         self.photoscape_filter_ids = list(PHOTOSCAPE_FILTER_IDS)
         self.preview_source_img: Optional[np.ndarray] = None
         self.preview_zoom: float = 1.0
+        self._is_busy: bool = False
         # Culori BGR memorate intre sesiuni.
         self.bg_color: tuple = tuple(self.cfg.get("bg_color", [255, 255, 255]))
         self.text_color: tuple = tuple(self.cfg.get("text_color", [0, 0, 0]))
@@ -908,8 +967,27 @@ class MainWindow(QWidget):
         left_l.setSpacing(4)
         left_label = QLabel("Imagini")
         left_label.setStyleSheet("color:#aaa; padding:4px;")
+        self.rotate_selected_combo = QComboBox()
+        self.rotate_selected_combo.addItem("Roteste imaginile selectate...", None)
+        self.rotate_selected_combo.addItem("90° spre dreapta", 90)
+        self.rotate_selected_combo.addItem("90° spre stanga", -90)
+        self.rotate_selected_combo.addItem("180°", 180)
+        self.rotate_selected_combo.setEnabled(False)
+        self.rotate_selected_combo.setToolTip(
+            "Selecteaza una sau mai multe imagini, apoi alege rotirea. "
+            "Se modifica fisierele originale dupa confirmare."
+        )
+        self.rotate_selected_combo.setStyleSheet(
+            "QComboBox { background:#3f3f3f; color:#eee; border:1px solid #666; "
+            "border-radius:4px; padding:5px 8px; }"
+            "QComboBox:hover { border-color:#90caf9; }"
+            "QComboBox:disabled { background:#333; color:#777; border-color:#444; }"
+            "QComboBox QAbstractItemView { background:#3a3a3a; color:#eee; "
+            "selection-background-color:#1565c0; }"
+        )
         self.thumbs = ThumbList()
         left_l.addWidget(left_label)
+        left_l.addWidget(self.rotate_selected_combo)
         left_l.addWidget(self.thumbs, 1)
         left.setStyleSheet("background:#2b2b2b;")
 
@@ -1208,8 +1286,10 @@ class MainWindow(QWidget):
         self.btn_choose.clicked.connect(self.choose_folder)
         self.btn_refresh.clicked.connect(self.refresh_folder)
         self.thumbs.currentItemChanged.connect(self._on_thumb_change)
+        self.thumbs.itemSelectionChanged.connect(self._update_rotate_selected_control)
         self.thumbs.itemsDeleted.connect(self._on_thumbs_deleted)
         self.thumbs.orderChanged.connect(self._on_thumbs_order_changed)
+        self.rotate_selected_combo.activated.connect(self.rotate_selected_images)
         self.btn_original.clicked.connect(self.show_original)
         self.btn_more.clicked.connect(self.show_more_filters)
         self.btn_zoom_in.clicked.connect(lambda: self._change_zoom(1.25))
@@ -1323,6 +1403,83 @@ class MainWindow(QWidget):
             bool(self.thumbs.files())
             and (self.current_filter_id is not None or self.current_ocr_mode is not None)
         )
+
+    def _selected_thumb_paths(self) -> list[Path]:
+        return [
+            Path(item.data(Qt.UserRole))
+            for item in self.thumbs.selectedItems()
+            if item.data(Qt.UserRole)
+        ]
+
+    def _update_rotate_selected_control(self):
+        selected_count = len(self.thumbs.selectedItems())
+        self.rotate_selected_combo.setEnabled(not self._is_busy and selected_count > 0)
+        if selected_count:
+            self.rotate_selected_combo.setToolTip(
+                f"Roteste cele {selected_count} imagini selectate. "
+                "Fisierele originale se modifica dupa confirmare."
+            )
+        else:
+            self.rotate_selected_combo.setToolTip(
+                "Selecteaza una sau mai multe imagini pentru rotire."
+            )
+
+    def rotate_selected_images(self, _index: int):
+        degrees = self.rotate_selected_combo.currentData()
+        self.rotate_selected_combo.setCurrentIndex(0)
+        if degrees is None:
+            return
+
+        paths = self._selected_thumb_paths()
+        if not paths:
+            self._update_rotate_selected_control()
+            return
+
+        direction = {90: "90° spre dreapta", -90: "90° spre stanga", 180: "180°"}[degrees]
+        noun = "imagine" if len(paths) == 1 else "imagini"
+        message = (
+            f"Vor fi rotite {len(paths)} {noun}: {direction}.\n\n"
+            "Actiunea modifica fisierele originale. Pentru siguranta, fiecare "
+            "imagine este scrisa mai intai temporar si abia apoi inlocuieste "
+            "fisierul initial.\n\nContinui?"
+        )
+        if QMessageBox.question(self, "Confirma rotirea", message) != QMessageBox.Yes:
+            return
+
+        self.status.setText(f"Rotez {len(paths)} {noun}: {direction}...")
+        self._set_busy(True)
+        self.progress.setVisible(True)
+        self.progress.setMaximum(len(paths))
+        self.progress.setValue(0)
+        worker = RotateWorker(paths, int(degrees))
+        worker.signals.progress.connect(self._on_batch_progress)
+        worker.signals.done.connect(self._on_rotate_done)
+        worker.signals.error.connect(self._on_rotate_error)
+        self.thread_pool.start(worker)
+
+    def _on_rotate_done(self, paths: list):
+        rotated = {Path(path) for path in paths}
+        for path in rotated:
+            image = imread_unicode(path)
+            item = self.thumbs.item_for_path(path)
+            if image is not None and item is not None:
+                item.setIcon(QIcon(make_thumb_pixmap(image, THUMB_SIZE)))
+
+        self.progress.setVisible(False)
+        self._set_busy(False)
+        if self.current_file in rotated:
+            # Reincarca originalul, iar filtrul activ se reaplica automat.
+            self.load_image(self.current_file)
+        else:
+            self.status.setText(f"Gata! Rotite: {len(rotated)} imagini")
+        self._update_rotate_selected_control()
+
+    def _on_rotate_error(self, tb: str):
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self._update_rotate_selected_control()
+        self.status.setText("Eroare la rotirea imaginilor")
+        QMessageBox.critical(self, "Rotire incompleta", tb)
 
     def _clear_preview_after_empty_list(self):
         self.current_file = None
@@ -1705,6 +1862,7 @@ class MainWindow(QWidget):
         self.thread_pool.start(worker)
 
     def _set_busy(self, busy: bool):
+        self._is_busy = busy
         self.btn_choose.setEnabled(not busy)
         self.btn_refresh.setEnabled(not busy)
         self.thumbs.setEnabled(not busy)
@@ -1722,6 +1880,7 @@ class MainWindow(QWidget):
             and bool(self.thumbs.files())
             and (self.current_filter_id is not None or self.current_ocr_mode is not None)
         )
+        self._update_rotate_selected_control()
 
     def _on_filter_done(self, result, filter_id: str):
         self.current_processed = result  # original processed (white bg)

@@ -648,6 +648,17 @@ def proc_shadow_only(img: np.ndarray, filepath: Optional[Path] = None) -> np.nda
     return _gamma_shadow(to_gray(img), gamma=2.5, threshold=170)
 
 
+def proc_umbra_plus(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Umbra++, in doua etape: Umbra, apoi Nou V.2.
+
+    Rezultatul primei etape ramane in memorie. Astfel evitam o salvare JPG
+    intermediara (care ar introduce artefacte de compresie) si nu este nevoie
+    de fisiere temporare in folderul TEMP.
+    """
+    without_shadow = proc_shadow_only(img, filepath)
+    return proc_nou_v2(without_shadow, filepath)
+
+
 def proc_red_lines_only(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
     """'Perfect Remove red lines FULL.py' -- desaturare linii colorate + adaptive."""
     return _remove_underlines_to_binary(to_bgr(img))
@@ -1236,6 +1247,7 @@ _NOU_V7_MODULE = None
 _NOU_V8_MODULE = None
 _NOU_V9_MODULE = None
 _NOU_V10_MODULE = None
+_NOU_V11_MODULE = None
 
 
 def proc_nou_v5(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
@@ -1357,6 +1369,32 @@ def proc_nou_v10(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray
     return result
 
 
+def _load_nou_v11_module():
+    """Incarca o singura data V11, inclusiv variantele Native RL."""
+    global _NOU_V11_MODULE
+    if _NOU_V11_MODULE is None:
+        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V11.py"
+        spec = importlib.util.spec_from_file_location("_nou_v11_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul Nou V.11: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _NOU_V11_MODULE = module
+    return _NOU_V11_MODULE
+
+
+def proc_nou_v11(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Text mai inchis si mai clar, pastrand tonurile de gri ale formulelor."""
+    result, _stats = _load_nou_v11_module().process(img, preset="dark", scale=1.0)
+    return result
+
+
+def proc_nou_v11_native(img: np.ndarray, variant: str) -> np.ndarray:
+    """V11 cu deconvolutie nativa: light, medium sau strong."""
+    result, _stats = _load_nou_v11_module().process_native(img, variant=variant)
+    return result
+
+
 def _stack_pages_vertically(pages: list) -> np.ndarray:
     """V9 poate intoarce doua pagini (stanga/dreapta). Aplicatia lucreaza cu o
     singura imagine per fisier, deci le punem una sub alta, pe latimea maxima,
@@ -1423,6 +1461,15 @@ FILTERS = {
         "desc": "Elimina shadow/ghost text.\n(gamma 2.5 + threshold 170)",
         "fn": proc_shadow_only,
         "make_pdf": False,
+        "jpeg_quality": 92,
+        "group": "Shadows & Linii",
+    },
+    "umbra_plus": {
+        "label": "Umbra++",
+        "desc": "Ruleaza Umbra, apoi Nou V.2, fara fisier temporar.\n"
+                "La Salveaza TOATE: JPG comprimat + Output.pdf.",
+        "fn": proc_umbra_plus,
+        "make_pdf": True,
         "jpeg_quality": 92,
         "group": "Shadows & Linii",
     },
@@ -1508,6 +1555,18 @@ FILTERS = {
         "group": "Shadows & Linii",
         "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V10.py"),
         "source_name": "Nou V10",
+    },
+    "nou_v11": {
+        "label": "Nou V.11",
+        "desc": "Pentru scanari gri deja lizibile, dar cu text prea palid.\n"
+                "Uniformizeaza hartia, inchide cerneala si accentueaza\n"
+                "contururile, pastrand formulele si tonurile fine.",
+        "fn": proc_nou_v11,
+        "make_pdf": False,
+        "jpeg_quality": 95,
+        "group": "Shadows & Linii",
+        "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V11.py"),
+        "source_name": "Nou V11",
     },
     "fundal_negru": {
         "label": "Fundal Negru",
@@ -1784,5 +1843,38 @@ def _register_line_filters() -> None:
         }
 
 
+NATIVE_RL_VARIANTS = (
+    ("native_rl_light", "Native 1", "light", "V11 Native: deconvolutie usoara, pentru litere fragile."),
+    ("native_rl_medium", "Native 2", "medium", "V11 Native: deconvolutie echilibrata pentru text palid."),
+    ("native_rl_strong", "Native 3", "strong", "V11 Native: deconvolutie puternica pentru formule neclare."),
+)
+
+
+def _make_native_rl_processor(variant: str):
+    def _processor(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+        return proc_nou_v11_native(img, variant)
+
+    return _processor
+
+
+def _register_native_rl_filters() -> None:
+    """Le adauga dupa Linie 9 in fereastra Template-uri suplimentare."""
+    script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V11.py"
+    for filter_id, label, variant, description in NATIVE_RL_VARIANTS:
+        PHOTOSCAPE_FILTER_IDS.append(filter_id)
+        FILTERS[filter_id] = {
+            "label": label,
+            "desc": description,
+            "fn": _make_native_rl_processor(variant),
+            "make_pdf": False,
+            "jpeg_quality": 95,
+            "group": "Native RL",
+            "is_photoscape": True,
+            "source_path": str(script_path),
+            "source_name": f"Nou V11 Native {variant}",
+        }
+
+
 _register_photoscape_filters()
 _register_line_filters()
+_register_native_rl_filters()
