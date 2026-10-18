@@ -1248,6 +1248,7 @@ _NOU_V8_MODULE = None
 _NOU_V9_MODULE = None
 _NOU_V10_MODULE = None
 _NOU_V11_MODULE = None
+_UMBRA_VARIANTS_MODULE = None
 
 
 def proc_nou_v5(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
@@ -1395,6 +1396,55 @@ def proc_nou_v11_native(img: np.ndarray, variant: str) -> np.ndarray:
     return result
 
 
+def _load_umbra_variants_module():
+    """Incarca motorul comun pentru Umbra_A ... Umbra_I."""
+    global _UMBRA_VARIANTS_MODULE
+    if _UMBRA_VARIANTS_MODULE is None:
+        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Umbra_variants.py"
+        spec = importlib.util.spec_from_file_location("_umbra_variants_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca variantele Umbra: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _UMBRA_VARIANTS_MODULE = module
+    return _UMBRA_VARIANTS_MODULE
+
+
+def _make_umbra_variant_processor(variant: str):
+    def _processor(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+        return _load_umbra_variants_module().process(img, variant, filepath)
+
+    return _processor
+
+
+def _umbra_variant_filter_specs() -> dict:
+    descriptions = {
+        "A": "Prag strict pentru umbre palide.",
+        "B": "Prag local Sauvola strict.",
+        "C": "Nucleu intunecat cu vecinatate larga.",
+        "D": "Black-hat strict pentru fundal neuniform.",
+        "E": "Reduce umbrele, pastrand tonuri de gri.",
+        "F": "Nucleu foarte strict: elimina maximum de umbre.",
+        "G": "Nucleu strict echilibrat.",
+        "H": "Elimina morfologic umbrele subtiri.",
+        "I": "Foloseste optional a doua scanare similara din acelasi folder.",
+    }
+    scripts_dir = Path(__file__).resolve().parent.parent / "original_scripts"
+    return {
+        f"umbra_{variant.lower()}": {
+            "label": f"Umbra_{variant}",
+            "desc": descriptions[variant],
+            "fn": _make_umbra_variant_processor(variant),
+            "make_pdf": False,
+            "jpeg_quality": 92,
+            "group": "Shadows & Linii",
+            "source_path": str(scripts_dir / f"Umbra_{variant}.py"),
+            "source_name": f"Umbra_{variant}",
+        }
+        for variant in "ABCDEFGHI"
+    }
+
+
 def _stack_pages_vertically(pages: list) -> np.ndarray:
     """V9 poate intoarce doua pagini (stanga/dreapta). Aplicatia lucreaza cu o
     singura imagine per fisier, deci le punem una sub alta, pe latimea maxima,
@@ -1473,6 +1523,7 @@ FILTERS = {
         "jpeg_quality": 92,
         "group": "Shadows & Linii",
     },
+    **_umbra_variant_filter_specs(),
     "red_lines_only": {
         "label": "Linii color",
         "desc": "Elimina sublinieri colorate.\n(HSV desaturare + binarizare adaptiva)",

@@ -11,9 +11,12 @@ Folderul curent este salvat intre sesiuni in config.json.
 """
 from __future__ import annotations
 
-import io
 import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -21,16 +24,15 @@ from typing import Optional
 
 import cv2
 import numpy as np
-from PIL import Image
 from PyQt5.QtCore import (
-    QDir, QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, pyqtSignal, pyqtSlot,
+    QDir, QEvent, QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, pyqtSignal, pyqtSlot,
 )
-from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QAction, QAbstractItemView, QApplication, QFileDialog, QFileSystemModel,
     QFrame, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
     QComboBox, QMenu, QMessageBox, QDialog, QGridLayout, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QSplitter, QStyle, QToolButton, QTreeView,
+    QScrollArea, QSizePolicy, QSlider, QSplitter, QStyle, QToolButton, QTreeView,
     QVBoxLayout, QWidget,
 )
 from PyQt5.QtGui import QIcon
@@ -52,7 +54,8 @@ THUMB_SIZE = 120
 THUMB_BG = "#1f1f1f"
 THUMB_TEXT_H = 30  # spatiu sub thumb pentru numele fisierului
 PREVIEW_MAX = 1600
-DEFAULT_JPEG_QUALITY = 80  # compresie moderata - text foarte clar, fisiere ~40% mai mici
+DEFAULT_JPEG_QUALITY = 65  # compresie unica, aplicata inainte de includerea in PDF
+PDF_BATCH_SIZE = 20  # pagini/lot; evita pastrarea intregii carti in memorie
 OCR_MODE_LABELS = {
     "auto": "OCR Auto",
     "top": "OCR dupa SUS",
@@ -106,6 +109,98 @@ def imwrite_unicode(path: Path, img: np.ndarray, params: list | None = None) -> 
         return True
     except Exception:
         return False
+
+
+def compress_image_for_pdf(path: Path, image: np.ndarray,
+                           quality: int = DEFAULT_JPEG_QUALITY) -> bool:
+    """Salveaza rezultatul final ca JPEG comprimat, o singura data.
+
+    Aceasta este etapa comuna tuturor filtrelor: se apeleaza numai dupa ce
+    filtrul, culorile si blur-ul au produs imaginea la rezolutia finala. PDF-ul
+    va incorpora apoi exact acesti bytes JPEG, fara o noua recomprimare.
+    """
+    quality = max(1, min(100, int(quality)))
+    return imwrite_unicode(path, image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+
+
+def build_pdf_in_batches(
+    image_paths: list[Path],
+    pdf_path: Path,
+    progress_callback=None,
+    batch_size: int = PDF_BATCH_SIZE,
+) -> None:
+    """Construieste un PDF mare fara a tine toate imaginile in memorie.
+
+    `img2pdf.convert([...])` cu sute de JPEG-uri acumula fiecare fisier in RAM
+    si poate esua cu un PDF gol. Aici sunt create PDF-uri temporare mici, apoi
+    sunt concatenate fara recomprimarea imaginilor. Fisierul final este mutat
+    peste Output.pdf numai dupa ce construirea s-a terminat cu succes.
+    """
+    if not HAS_IMG2PDF:
+        raise RuntimeError("Lipseste modulul img2pdf pentru generarea PDF-ului.")
+    if not image_paths:
+        raise RuntimeError("Nu exista imagini pentru PDF.")
+
+    batch_size = max(1, int(batch_size))
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    total_batches = (len(image_paths) + batch_size - 1) // batch_size
+    temp_root = Path(tempfile.mkdtemp(prefix=".pdf_loturi_", dir=str(pdf_path.parent)))
+    final_temporary = temp_root / "Output_final_temporar.pdf"
+    parts: list[Path] = []
+
+    try:
+        for batch_number, start in enumerate(range(0, len(image_paths), batch_size), 1):
+            if progress_callback:
+                progress_callback(f"PDF: lotul {batch_number}/{total_batches}...")
+            part_path = temp_root / f"lot_{batch_number:03d}.pdf"
+            batch = image_paths[start : start + batch_size]
+            # Fiecare lot are maximum 20 de JPEG-uri in memorie, iar
+            # outputstream evita un al doilea buffer cu PDF-ul acelui lot.
+            with part_path.open("wb") as stream:
+                img2pdf.convert(*(str(image) for image in batch), outputstream=stream)
+            if not part_path.exists() or part_path.stat().st_size == 0:
+                raise RuntimeError(f"Lotul PDF nu a putut fi creat: {part_path.name}")
+            parts.append(part_path)
+
+        if len(parts) == 1:
+            shutil.copyfile(parts[0], final_temporary)
+        else:
+            if progress_callback:
+                progress_callback("PDF: unesc loturile fara recomprimare...")
+            pdftk = shutil.which("pdftk")
+            if pdftk:
+                command = [pdftk, *(str(part) for part in parts), "cat", "output", str(final_temporary)]
+                startupinfo = None
+                if os.name == "nt":
+                    startupinfo = subprocess.STARTUPINFO()
+                    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                completed = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    startupinfo=startupinfo,
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    detail = (completed.stderr or completed.stdout or "eroare necunoscuta").strip()
+                    raise RuntimeError(f"Nu pot uni loturile PDF: {detail}")
+            else:
+                # Rezerva portabila pentru instalari fara PDFtk.
+                import pikepdf
+
+                with pikepdf.Pdf.new() as merged:
+                    for part in parts:
+                        with pikepdf.Pdf.open(part) as source_pdf:
+                            merged.pages.extend(source_pdf.pages)
+                    merged.save(final_temporary)
+
+        if not final_temporary.exists() or final_temporary.stat().st_size == 0:
+            raise RuntimeError("PDF-ul final temporar este gol.")
+        # Inlocuire atomica: un PDF vechi valid nu mai este sters daca apare
+        # o eroare in timpul construirii cartii noi.
+        os.replace(final_temporary, pdf_path)
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def make_thumb_pixmap(img: np.ndarray, size: int = THUMB_SIZE) -> QPixmap:
@@ -235,6 +330,68 @@ def _apply_colors_to_array(
 def _apply_bg_color_to_array(img: np.ndarray, bg_color: tuple) -> np.ndarray:
     """Compatibilitate cu apelurile vechi."""
     return _apply_colors_to_array(img, bg_color, (0, 0, 0))
+
+
+def replace_similar_color(
+    img: np.ndarray,
+    source_bgr: Optional[tuple],
+    target_bgr: Optional[tuple],
+    tolerance: int = 18,
+) -> np.ndarray:
+    """Inlocuieste numai pixelii apropiati de nuanta selectata cu pipeta.
+
+    Distanta este calculata in spatiul BGR. Toleranta este controlata de
+    utilizator, astfel incat poate elimina urma mai deschisa a umbrei fara sa
+    afecteze litera mai inchisa din fata.
+    """
+    if img is None or source_bgr is None or target_bgr is None:
+        return img
+
+    tolerance = max(0, min(100, int(tolerance)))
+    if img.ndim == 2:
+        result = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.shape[2] == 4:
+        result = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    else:
+        result = img.copy()
+
+    sample = np.asarray(source_bgr, dtype=np.int16).reshape(1, 1, 3)
+    pixels = result.astype(np.int16)
+    squared_distance = np.sum((pixels - sample) ** 2, axis=2)
+    mask = squared_distance <= tolerance * tolerance
+    if np.any(mask):
+        result[mask] = np.asarray(target_bgr, dtype=np.uint8)
+    return result
+
+
+def replace_similar_colors(
+    img: np.ndarray,
+    changes: list[tuple[tuple, tuple, int]] | None,
+) -> np.ndarray:
+    """Aplica mai multe substitutii de culoare fara ca una sa o strice pe alta.
+
+    Toate mastile sunt calculate pe imaginea de intrare, nu pe rezultatul
+    intermediar. Astfel, o nuanta transformata in alb nu va fi modificata din
+    greseala de o alta regula care are albul ca sursa.
+    """
+    if not changes:
+        return img
+    if img.ndim == 2:
+        original = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.shape[2] == 4:
+        original = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    else:
+        original = img.copy()
+    result = original.copy()
+    pixels = original.astype(np.int16)
+    for source_bgr, target_bgr, tolerance in changes:
+        sample = np.asarray(source_bgr, dtype=np.int16).reshape(1, 1, 3)
+        tolerance = max(0, min(100, int(tolerance)))
+        squared_distance = np.sum((pixels - sample) ** 2, axis=2)
+        mask = squared_distance <= tolerance * tolerance
+        if np.any(mask):
+            result[mask] = np.asarray(target_bgr, dtype=np.uint8)
+    return result
 
 
 BLUR_FILTERS = {
@@ -403,7 +560,8 @@ class BatchSaveWorker(QRunnable):
     def __init__(self, files: list[Path], output_dir: Path, filter_id: str,
                  bg_color: tuple = (255, 255, 255),
                  text_color: tuple = (0, 0, 0),
-                 blur_filter: str = "none"):
+                 blur_filter: str = "none",
+                 color_picker_changes: Optional[list[tuple[tuple, tuple, int]]] = None):
         super().__init__()
         self.files = files
         self.output_dir = output_dir
@@ -411,6 +569,7 @@ class BatchSaveWorker(QRunnable):
         self.bg_color = bg_color
         self.text_color = text_color
         self.blur_filter = blur_filter
+        self.color_picker_changes = list(color_picker_changes or [])
         self.signals = BatchSignals()
 
     @pyqtSlot()
@@ -434,9 +593,12 @@ class BatchSaveWorker(QRunnable):
                 # Aplicam culoarea de fundal aleasa
                 result = _apply_colors_to_array(result, self.bg_color, self.text_color)
                 result = _apply_blur_filter(result, self.blur_filter)
-                # Salvam ca JPG cu compresie moderata
+                result = replace_similar_colors(result, self.color_picker_changes)
+                # Toate filtrele ajung aici dupa rezolutia finala: compresia
+                # JPEG unica este facuta inainte ca pagina sa intre in PDF.
                 out_jpg = self.output_dir / (f.stem + ".jpg")
-                imwrite_unicode(out_jpg, result, [cv2.IMWRITE_JPEG_QUALITY, jpeg_q])
+                if not compress_image_for_pdf(out_jpg, result, jpeg_q):
+                    raise RuntimeError(f"Nu pot comprima imaginea: {out_jpg}")
                 jpg_paths.append(out_jpg)
 
             # PDF generat ÎNTOTDEAUNA (indiferent de filtru), cu poze in ordinea fisierelor
@@ -445,16 +607,11 @@ class BatchSaveWorker(QRunnable):
                 # Sortam alfabetic ca sa garantam ordinea, chiar daca jpg_paths nu mai e in ordine
                 ordered = sorted(jpg_paths, key=lambda p: p.name.lower())
                 pdf_path = self.output_dir / "Output.pdf"
-                pdf_images = []
-                for cf in ordered:
-                    img_pil = Image.open(cf)
-                    if img_pil.mode != "RGB":
-                        img_pil = img_pil.convert("RGB")
-                    buf = io.BytesIO()
-                    img_pil.save(buf, format="JPEG", quality=jpeg_q)
-                    pdf_images.append(buf.getvalue())
-                with open(pdf_path, "wb") as fh:
-                    fh.write(img2pdf.convert(pdf_images))
+                build_pdf_in_batches(
+                    ordered,
+                    pdf_path,
+                    progress_callback=lambda message: self.signals.progress.emit(total, total, message),
+                )
 
             log_text = _template_log_text(
                 spec,
@@ -472,6 +629,89 @@ class BatchSaveWorker(QRunnable):
             (self.output_dir / "template_folosit.log").write_text(log_text, encoding="utf-8")
 
             self.signals.done.emit(str(self.output_dir))
+        except Exception:
+            self.signals.error.emit(traceback.format_exc())
+
+
+class ColorPickerApplySignals(QObject):
+    thumbnail_ready = pyqtSignal(object, str)
+    progress = pyqtSignal(int, int, str)
+    done = pyqtSignal(int)
+    error = pyqtSignal(str)
+
+
+def make_thumbnail_array(img: np.ndarray, size: int) -> np.ndarray:
+    """Versiune OpenCV a miniaturii; poate rula sigur in worker-ul de fundal."""
+    if img.ndim == 2:
+        source = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.shape[2] == 4:
+        source = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    else:
+        source = img
+    height, width = source.shape[:2]
+    scale = min(size / width, size / height)
+    resized = cv2.resize(
+        source,
+        (max(1, int(width * scale)), max(1, int(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+    canvas = np.full((size, size, 3), 31, dtype=np.uint8)
+    rh, rw = resized.shape[:2]
+    top = (size - rh) // 2
+    left = (size - rw) // 2
+    canvas[top:top + rh, left:left + rw] = resized
+    return canvas
+
+
+class ColorPickerApplyWorker(QRunnable):
+    """Pregateste pe rand miniaturile corectate pentru fiecare pagina din lista.
+
+    Nu scrie nimic pe disc: este o aplicare vizibila in aplicatie. Salvarea
+    definitiva ramane controlata de butoanele obisnuite de salvare.
+    """
+
+    def __init__(
+        self,
+        files: list[Path],
+        filter_id: Optional[str],
+        bg_color: tuple,
+        text_color: tuple,
+        blur_filter: str,
+        color_picker_changes: list[tuple[tuple, tuple, int]],
+        thumbnail_size: int,
+    ):
+        super().__init__()
+        self.files = files
+        self.filter_id = filter_id
+        self.bg_color = bg_color
+        self.text_color = text_color
+        self.blur_filter = blur_filter
+        self.color_picker_changes = list(color_picker_changes)
+        self.thumbnail_size = thumbnail_size
+        self.signals = ColorPickerApplySignals()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            fn = FILTERS[self.filter_id]["fn"] if self.filter_id else None
+            total = len(self.files)
+            for index, path in enumerate(self.files, 1):
+                original = imread_unicode(path)
+                if original is None:
+                    self.signals.progress.emit(index, total, path.name)
+                    continue
+                if fn is not None:
+                    display = fn(original, path)
+                    display = _apply_colors_to_array(display, self.bg_color, self.text_color)
+                    display = _apply_blur_filter(display, self.blur_filter)
+                else:
+                    display = original
+                display = replace_similar_colors(display, self.color_picker_changes)
+                self.signals.thumbnail_ready.emit(
+                    make_thumbnail_array(display, self.thumbnail_size), str(path)
+                )
+                self.signals.progress.emit(index, total, path.name)
+            self.signals.done.emit(total)
         except Exception:
             self.signals.error.emit(traceback.format_exc())
 
@@ -707,18 +947,276 @@ class BlurFilterPicker(QToolButton):
 
 
 # ============================================================
+# Pipeta pentru alegerea unei nuante direct din imagine
+# ============================================================
+class ColorPickerDialog(QDialog):
+    """Panou nemodal pentru eliminarea unei nuante cu o alta culoare."""
+
+    pick_requested = pyqtSignal(str)          # "source" sau "target"
+    target_selected = pyqtSignal(tuple)       # BGR
+    tolerance_changed = pyqtSignal(int)
+    reset_requested = pyqtSignal()
+    apply_requested = pyqtSignal()
+    undo_requested = pyqtSignal()
+    redo_requested = pyqtSignal()
+
+    TARGET_COLORS = [
+        ((255, 255, 255), "Alb pur"),
+        ((245, 245, 245), "Gri foarte deschis"),
+        ((235, 253, 255), "Crem deschis"),
+        ((205, 250, 255), "Galben pal"),
+        ((0, 0, 0), "Negru"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Color Picker - corecteaza scrisul dublu")
+        self.setWindowFlags(self.windowFlags() | Qt.Tool)
+        self.setModal(False)
+        self.setMinimumWidth(370)
+        self.resize(400, 590)
+        self.setStyleSheet(
+            "QDialog { background:#202124; color:#eee; }"
+            "QLabel { color:#eee; }"
+        )
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+
+        title = QLabel("Color Picker")
+        title.setStyleSheet("font-size:19px; font-weight:bold; color:#81d4fa;")
+        outer.addWidget(title)
+
+        self.instruction = QLabel(
+            "1. Selecteaza nuanta mai deschisa din dublura.\n"
+            "2. Alege culoarea care o acopera."
+        )
+        self.instruction.setWordWrap(True)
+        self.instruction.setStyleSheet("color:#c7d1d8; padding-bottom:2px;")
+        outer.addWidget(self.instruction)
+
+        self.btn_pick_source = QPushButton("1. Selecteaza nuanta de eliminat")
+        self.btn_pick_source.setMinimumHeight(38)
+        self.btn_pick_source.clicked.connect(lambda: self.pick_requested.emit("source"))
+        outer.addWidget(self.btn_pick_source)
+
+        self.source_swatch = QLabel()
+        self.source_swatch.setMinimumHeight(34)
+        self.source_swatch.setAlignment(Qt.AlignCenter)
+        outer.addWidget(self.source_swatch)
+
+        self.btn_pick_target = QPushButton("2. Selecteaza culoarea de acoperire")
+        self.btn_pick_target.setMinimumHeight(38)
+        self.btn_pick_target.clicked.connect(lambda: self.pick_requested.emit("target"))
+        outer.addWidget(self.btn_pick_target)
+
+        self.target_swatch = QLabel()
+        self.target_swatch.setMinimumHeight(34)
+        self.target_swatch.setAlignment(Qt.AlignCenter)
+        outer.addWidget(self.target_swatch)
+
+        self.changes_title = QLabel("Nuante pregatite: 0")
+        self.changes_title.setStyleSheet("color:#a8c7fa; font-weight:bold; padding-top:2px;")
+        outer.addWidget(self.changes_title)
+        self.changes_list = QListWidget()
+        self.changes_list.setMaximumHeight(112)
+        self.changes_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.changes_list.setStyleSheet(
+            "QListWidget { background:#17181a; color:#e8eaed; border:1px solid #4f6470;"
+            " border-radius:4px; padding:2px; }"
+            "QListWidget::item { padding:3px 5px; }"
+        )
+        outer.addWidget(self.changes_list)
+
+        palette_title = QLabel("Sau alege direct culoarea de acoperire")
+        palette_title.setStyleSheet("color:#a8c7fa; font-weight:bold; padding-top:3px;")
+        outer.addWidget(palette_title)
+        palette = QGridLayout()
+        palette.setHorizontalSpacing(6)
+        palette.setVerticalSpacing(6)
+        for index, (rgb, name) in enumerate(self.TARGET_COLORS):
+            r, g, b = rgb
+            button = QPushButton(name)
+            button.setMinimumHeight(30)
+            button.setStyleSheet(
+                f"QPushButton {{ background:rgb({r},{g},{b}); color:"
+                f"{'#111' if (r * 299 + g * 587 + b * 114) > 145000 else '#fff'}; "
+                "border:1px solid #777; border-radius:4px; padding:3px 7px; }"
+                "QPushButton:hover { border:2px solid #81d4fa; }"
+            )
+            button.clicked.connect(
+                lambda _checked=False, color=(b, g, r): self.target_selected.emit(color)
+            )
+            row, column = divmod(index, 2)
+            palette.addWidget(button, row, column)
+        outer.addLayout(palette)
+
+        tolerance_row = QHBoxLayout()
+        tolerance_row.setContentsMargins(0, 4, 0, 0)
+        tolerance_label = QLabel("Toleranta")
+        tolerance_label.setToolTip("Cat de apropiati trebuie sa fie pixelii de nuanta aleasa")
+        self.tolerance_value = QLabel()
+        self.tolerance_value.setStyleSheet("color:#81d4fa; font-weight:bold;")
+        self.tolerance_slider = QSlider(Qt.Horizontal)
+        self.tolerance_slider.setRange(0, 80)
+        self.tolerance_slider.setValue(18)
+        self.tolerance_slider.valueChanged.connect(self._on_tolerance_change)
+        tolerance_row.addWidget(tolerance_label)
+        tolerance_row.addWidget(self.tolerance_slider, 1)
+        tolerance_row.addWidget(self.tolerance_value)
+        outer.addLayout(tolerance_row)
+
+        self.hover_color = QLabel("Pixel sub cursor: -")
+        self.hover_color.setStyleSheet("color:#b0bec5; font-size:11px;")
+        outer.addWidget(self.hover_color)
+
+        bottom = QHBoxLayout()
+        self.btn_reset = QPushButton("Reset toate nuantele")
+        self.btn_reset.setToolTip("Sterge toate schimbarile Color Picker si restaureaza aspectul fara aceste corectii")
+        self.btn_reset.setStyleSheet(
+            "QPushButton { background:#6d3030; color:#fff; border:1px solid #a65a5a;"
+            " border-radius:4px; padding:7px 10px; }"
+            "QPushButton:hover { background:#813838; }"
+        )
+        self.btn_reset.clicked.connect(self.reset_requested)
+        apply = QPushButton("Aplica")
+        apply.setToolTip("Confirma corectia pentru toate paginile si pentru salvarile ulterioare")
+        apply.setStyleSheet(
+            "QPushButton { background:#00897b; color:white; border:1px solid #4db6ac;"
+            " border-radius:4px; padding:7px 12px; font-weight:bold; }"
+            "QPushButton:hover { background:#00a896; }"
+        )
+        apply.clicked.connect(self._apply_and_close)
+        close = QPushButton("Inchide")
+        close.setStyleSheet(
+            "QPushButton { background:#37474f; color:white; border:1px solid #607d8b;"
+            " border-radius:4px; padding:7px 14px; }"
+            "QPushButton:hover { background:#455a64; }"
+        )
+        close.clicked.connect(self.reject)
+        bottom.addWidget(self.btn_reset)
+        bottom.addStretch(1)
+        bottom.addWidget(apply)
+        bottom.addWidget(close)
+        outer.addLayout(bottom)
+
+        self.set_colors(None, None)
+        self.set_changes([])
+        self._on_tolerance_change(self.tolerance_slider.value())
+        self.set_pick_mode(None)
+
+    @staticmethod
+    def _swatch_style(bgr: Optional[tuple]) -> str:
+        if bgr is None:
+            return (
+                "background:#303134; color:#bdbdbd; border:1px dashed #777;"
+                " border-radius:4px; padding:5px;"
+            )
+        b, g, r = bgr
+        luminance = r * 299 + g * 587 + b * 114
+        text = "#111" if luminance > 145000 else "#fff"
+        return (
+            f"background:rgb({r},{g},{b}); color:{text}; border:2px solid #90caf9;"
+            " border-radius:4px; padding:5px; font-weight:bold;"
+        )
+
+    @staticmethod
+    def _color_text(prefix: str, bgr: Optional[tuple]) -> str:
+        if bgr is None:
+            return f"{prefix}: inca nealeasa"
+        b, g, r = bgr
+        return f"{prefix}: BGR ({b}, {g}, {r})"
+
+    def set_colors(self, source_bgr: Optional[tuple], target_bgr: Optional[tuple]):
+        self.source_swatch.setText(self._color_text("Nuanta eliminata", source_bgr))
+        self.source_swatch.setStyleSheet(self._swatch_style(source_bgr))
+        self.target_swatch.setText(self._color_text("Culoare de acoperire", target_bgr))
+        self.target_swatch.setStyleSheet(self._swatch_style(target_bgr))
+        self.btn_pick_target.setEnabled(source_bgr is not None)
+
+    def set_changes(self, changes: list[tuple[tuple, tuple, int]]):
+        self.changes_list.clear()
+        self.changes_title.setText(f"Nuante pregatite: {len(changes)}  (Ctrl+Z / Ctrl+Y)")
+        for index, (source, target, tolerance) in enumerate(changes, 1):
+            sb, sg, sr = source
+            tb, tg, tr = target
+            self.changes_list.addItem(
+                f"{index}. ({sb}, {sg}, {sr})  →  ({tb}, {tg}, {tr})   tol. {tolerance}"
+            )
+        self.btn_reset.setEnabled(bool(changes))
+
+    def set_hover_color(self, bgr: Optional[tuple]):
+        self.hover_color.setText(
+            "Pixel sub cursor: -" if bgr is None else self._color_text("Pixel sub cursor", bgr)
+        )
+
+    def set_pick_mode(self, mode: Optional[str]):
+        source_active = mode == "source"
+        target_active = mode == "target"
+        normal = (
+            "QPushButton { background:#263238; color:#eee; border:1px solid #607d8b;"
+            " border-radius:5px; font-weight:bold; }"
+            "QPushButton:hover { background:#37474f; }"
+        )
+        active = (
+            "QPushButton { background:#0288d1; color:white; border:2px solid #81d4fa;"
+            " border-radius:5px; font-weight:bold; }"
+        )
+        self.btn_pick_source.setStyleSheet(active if source_active else normal)
+        self.btn_pick_target.setStyleSheet(active if target_active else normal)
+        if source_active:
+            self.instruction.setText("Muta cursorul peste litera mai deschisa si fa click. Cercului marit iti arata pixelii.")
+        elif target_active:
+            self.instruction.setText("Fa click pe culoarea dorita din pagina sau alege una din paleta de mai jos.")
+        else:
+            self.instruction.setText(
+                "Alege nuanta de eliminat, apoi culoarea care o acopera. "
+                "Corectia se vede imediat in preview; confirma cu 'Aplica'."
+            )
+
+    def set_tolerance(self, tolerance: int):
+        self.tolerance_slider.blockSignals(True)
+        self.tolerance_slider.setValue(max(0, min(80, int(tolerance))))
+        self.tolerance_slider.blockSignals(False)
+        self._on_tolerance_change(self.tolerance_slider.value())
+
+    def _on_tolerance_change(self, value: int):
+        self.tolerance_value.setText(str(value))
+        self.tolerance_changed.emit(value)
+
+    def _apply_and_close(self):
+        self.apply_requested.emit()
+        self.accept()
+
+    def keyPressEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            if event.key() == Qt.Key_Z:
+                self.undo_requested.emit()
+                event.accept()
+                return
+            if event.key() == Qt.Key_Y:
+                self.redo_requested.emit()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
+# ============================================================
 # Widget pentru thumbnails
 # ============================================================
 class ThumbList(QListWidget):
     itemsDeleted = pyqtSignal(list)
     orderChanged = pyqtSignal()
+    thumbnailZoomRequested = pyqtSignal(float)
 
     def __init__(self):
         super().__init__()
+        self.thumbnail_size = THUMB_SIZE
         self.setViewMode(QListView.IconMode)
-        self.setIconSize(QSize(THUMB_SIZE, THUMB_SIZE))
+        self.setIconSize(QSize(self.thumbnail_size, self.thumbnail_size))
         # gridSize = celula fixa pentru fiecare item -> latime uniforma, fara saritura
-        self.setGridSize(QSize(THUMB_SIZE + 12, THUMB_SIZE + THUMB_TEXT_H))
+        self.setGridSize(self._item_size())
         self.setResizeMode(QListView.Adjust)
         self.setFlow(QListView.TopToBottom)
         self.setWrapping(False)
@@ -737,6 +1235,7 @@ class ThumbList(QListWidget):
         self.setTextElideMode(Qt.ElideMiddle)
         self.setWordWrap(False)
         self.setSelectionRectVisible(False)
+        self.setToolTip("Ctrl + rotița mouse-ului: mărește sau micșorează miniaturile")
         # Border 1px inclus si cand NU e selectat -> dimensiune constanta = nicio sariutra
         self.setStyleSheet(
             "QListWidget { background:#2b2b2b; color:#ddd; border:none; outline:0; }"
@@ -754,15 +1253,36 @@ class ThumbList(QListWidget):
         )
         self._files: list[Path] = []
 
+    def _item_size(self) -> QSize:
+        return QSize(self.thumbnail_size + 12, self.thumbnail_size + THUMB_TEXT_H)
+
+    def _placeholder_icon(self) -> QIcon:
+        placeholder = QPixmap(self.thumbnail_size, self.thumbnail_size)
+        placeholder.fill(QColor(THUMB_BG))
+        return QIcon(placeholder)
+
+    def set_thumbnail_size(self, size: int):
+        """Redimensioneaza celulele; imaginile reale sunt reincarcate asincron."""
+        size = max(64, min(360, int(size)))
+        if size == self.thumbnail_size:
+            return
+        self.thumbnail_size = size
+        self.setIconSize(QSize(size, size))
+        item_size = self._item_size()
+        placeholder_icon = self._placeholder_icon()
+        for index in range(self.count()):
+            item = self.item(index)
+            if item is not None:
+                item.setSizeHint(item_size)
+                item.setIcon(placeholder_icon)
+        self.setGridSize(item_size)
+
     def populate(self, files: list[Path]):
         self.clear()
         self._files = list(files)
-        item_size = QSize(THUMB_SIZE + 12, THUMB_SIZE + THUMB_TEXT_H)
+        item_size = self._item_size()
         # placeholder pentru pana se incarca thumb-ul real (fundal uniform)
-        placeholder = QPixmap(THUMB_SIZE, THUMB_SIZE)
-        placeholder.fill(QColor(THUMB_BG))
-        from PyQt5.QtGui import QIcon
-        placeholder_icon = QIcon(placeholder)
+        placeholder_icon = self._placeholder_icon()
         for f in files:
             item = QListWidgetItem(f.name)
             item.setData(Qt.UserRole, str(f))
@@ -836,6 +1356,16 @@ class ThumbList(QListWidget):
             return
         super().keyPressEvent(event)
 
+    def wheelEvent(self, event):
+        """Ctrl+Scroll peste lista modifica exclusiv marimea miniaturilor."""
+        if event.modifiers() & Qt.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta:
+                self.thumbnailZoomRequested.emit(1.15 if delta > 0 else 1 / 1.15)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
     def mousePressEvent(self, event):
         if (
             event.button() == Qt.LeftButton
@@ -882,6 +1412,26 @@ class MainWindow(QWidget):
         self.photoscape_filter_ids = list(PHOTOSCAPE_FILTER_IDS)
         self.preview_source_img: Optional[np.ndarray] = None
         self.preview_zoom: float = 1.0
+        self.thumbnail_zoom: float = 1.0
+        # Corectie interactiva: valorile din dialog sunt provizorii pana cand
+        # utilizatorul apasa "Aplica". Doar valorile confirmate
+        # ajung in fisierele salvate si in procesarea pe toate imaginile.
+        # O sesiune poate contine multe nuante. ``color_pick_changes`` este
+        # lista provizorie din fereastra Color Picker, iar
+        # ``color_replace_changes`` este lista deja confirmata cu „Aplica”.
+        # Fiecare element este: (BGR de eliminat, BGR de acoperire, toleranta).
+        self.color_pick_source_bgr: Optional[tuple] = None
+        self.color_pick_target_bgr: Optional[tuple] = None
+        self.color_pick_tolerance: int = 18
+        self.color_pick_changes: list[tuple[tuple, tuple, int]] = []
+        self.color_replace_changes: list[tuple[tuple, tuple, int]] = []
+        # Stari complete, nu doar ultima culoare: astfel Ctrl+Z/Ctrl+Y merg
+        # corect chiar dupa zeci sau sute de alegeri.
+        self.color_picker_undo_stack: list[list[tuple[tuple, tuple, int]]] = []
+        self.color_picker_redo_stack: list[list[tuple[tuple, tuple, int]]] = []
+        self.color_pick_mode: Optional[str] = None
+        self.color_picker_dialog: Optional[ColorPickerDialog] = None
+        self.color_magnifier: Optional[QLabel] = None
         self._is_busy: bool = False
         # Culori BGR memorate intre sesiuni.
         self.bg_color: tuple = tuple(self.cfg.get("bg_color", [255, 255, 255]))
@@ -947,9 +1497,22 @@ class MainWindow(QWidget):
             "QPushButton:pressed { background:#00695c; }"
             "QPushButton:disabled { background:#555; color:#999; }"
         )
+        self.btn_color_picker = QPushButton("Color Picker")
+        self.btn_color_picker.setMinimumHeight(36)
+        self.btn_color_picker.setCursor(Qt.PointingHandCursor)
+        self.btn_color_picker.setToolTip(
+            "Alege o nuanta din imagine si inlocuieste-o cu alta culoare"
+        )
+        self.btn_color_picker.setStyleSheet(
+            "QPushButton { background:#039be5; color:white; border:1px solid #81d4fa;"
+            " border-radius:5px; font-weight:bold; padding:4px 14px; }"
+            "QPushButton:hover { background:#03a9f4; border:2px solid #b3e5fc; }"
+            "QPushButton:disabled { background:#455a64; color:#9e9e9e; border:1px solid #607d8b; }"
+        )
         top.addWidget(folder_lbl)
         top.addWidget(self.folder_label, 1)
         top.addWidget(self.btn_refresh)
+        top.addWidget(self.btn_color_picker)
         top.addWidget(self.btn_choose)
         top_w = QWidget()
         top_w.setLayout(top)
@@ -1001,6 +1564,8 @@ class MainWindow(QWidget):
         self.preview_label = QLabel("Selecteaza un folder si apoi o imagine")
         self.preview_label.setAlignment(Qt.AlignCenter)
         self.preview_label.setStyleSheet("color:#777; font-size:14px;")
+        self.preview_label.setMouseTracking(True)
+        self.preview_scroll.viewport().setMouseTracking(True)
         self.preview_scroll.setWidget(self.preview_label)
         self.preview_scroll.setStyleSheet("background:#3a3a3a; border:none;")
         self.preview_scroll.installEventFilter(self)
@@ -1289,7 +1854,9 @@ class MainWindow(QWidget):
         self.thumbs.itemSelectionChanged.connect(self._update_rotate_selected_control)
         self.thumbs.itemsDeleted.connect(self._on_thumbs_deleted)
         self.thumbs.orderChanged.connect(self._on_thumbs_order_changed)
+        self.thumbs.thumbnailZoomRequested.connect(self._change_thumbnail_zoom)
         self.rotate_selected_combo.activated.connect(self.rotate_selected_images)
+        self.btn_color_picker.clicked.connect(self.show_color_picker)
         self.btn_original.clicked.connect(self.show_original)
         self.btn_more.clicked.connect(self.show_more_filters)
         self.btn_zoom_in.clicked.connect(lambda: self._change_zoom(1.25))
@@ -1309,14 +1876,427 @@ class MainWindow(QWidget):
         return True
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Wheel and self._zoom_from_wheel(event):
-            return True
+        # Cat timp panoul Color Picker este deschis, istoricul lui are
+        # prioritate indiferent daca focusul este pe imagine, pe lista de
+        # nuante sau pe unul dintre butoanele din panou.
+        dialog_open = (
+            self.color_picker_dialog is not None
+            and self.color_picker_dialog.isVisible()
+        )
+        if (
+            dialog_open
+            and event.type() == QEvent.KeyPress
+            and event.modifiers() & Qt.ControlModifier
+        ):
+            if event.key() == Qt.Key_Z:
+                self._undo_color_picker_change()
+                return True
+            if event.key() == Qt.Key_Y:
+                self._redo_color_picker_change()
+                return True
+
+        preview_targets = (
+            self.preview_scroll,
+            self.preview_scroll.viewport(),
+            self.preview_label,
+        )
+        if watched in preview_targets:
+            if self.color_pick_mode is not None:
+                if event.type() == QEvent.MouseMove:
+                    self._show_color_magnifier(watched, event)
+                elif event.type() == QEvent.Leave:
+                    self._hide_color_magnifier()
+                elif (
+                    event.type() == QEvent.MouseButtonPress
+                    and event.button() == Qt.LeftButton
+                ):
+                    picked = self._color_from_preview_event(watched, event)
+                    if picked is not None:
+                        self._pick_color_from_preview(picked)
+                    return True
+            if event.type() == QEvent.Wheel and self._zoom_from_wheel(event):
+                return True
         return super().eventFilter(watched, event)
 
     def wheelEvent(self, event):
-        if self._zoom_from_wheel(event):
+        over_preview = self.preview_scroll.underMouse() or self.preview_scroll.viewport().underMouse()
+        if over_preview and self._zoom_from_wheel(event):
             return
         super().wheelEvent(event)
+
+    # ---------- Color Picker (pipeta pentru nuantele duble) ----------
+    def show_color_picker(self):
+        if self.preview_source_img is None:
+            self.status.setText("Selecteaza intai o imagine pentru Color Picker")
+            return
+        if self.color_picker_dialog is None:
+            dialog = ColorPickerDialog(self)
+            dialog.pick_requested.connect(self._begin_color_pick)
+            dialog.target_selected.connect(self._set_color_pick_target)
+            dialog.tolerance_changed.connect(self._set_color_pick_tolerance)
+            dialog.reset_requested.connect(self._reset_color_picker_changes)
+            dialog.undo_requested.connect(self._undo_color_picker_change)
+            dialog.redo_requested.connect(self._redo_color_picker_change)
+            dialog.apply_requested.connect(self._commit_color_pick_correction)
+            dialog.rejected.connect(self._discard_color_pick_changes)
+            self.color_picker_dialog = dialog
+
+        dialog = self.color_picker_dialog
+        # La fiecare deschidere pornim de la ultima corectie confirmata.
+        # Astfel, "Inchide" devine un Cancel autentic pentru modificarile noi.
+        if not dialog.isVisible():
+            self.color_pick_source_bgr = None
+            self.color_pick_target_bgr = None
+            self.color_pick_tolerance = 18
+            self.color_pick_changes = list(self.color_replace_changes)
+            self.color_picker_undo_stack.clear()
+            self.color_picker_redo_stack.clear()
+        dialog.set_colors(self.color_pick_source_bgr, self.color_pick_target_bgr)
+        dialog.set_changes(self.color_pick_changes)
+        dialog.set_tolerance(self.color_pick_tolerance)
+        dialog.set_pick_mode(self.color_pick_mode)
+        if not dialog.isVisible():
+            origin = self.mapToGlobal(QPoint(max(12, self.width() - dialog.width() - 20), 55))
+            dialog.move(origin)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _begin_color_pick(self, mode: str):
+        if self.preview_source_img is None:
+            self.status.setText("Nu exista o imagine din care sa alegi culoarea")
+            return
+        if mode == "target" and self.color_pick_source_bgr is None:
+            self.status.setText("Alege mai intai nuanta care trebuie eliminata")
+            return
+        self.color_pick_mode = mode
+        self.preview_label.setCursor(Qt.CrossCursor)
+        self.preview_scroll.viewport().setCursor(Qt.CrossCursor)
+        if self.color_picker_dialog is not None:
+            self.color_picker_dialog.set_pick_mode(mode)
+        label = "nuanta de eliminat" if mode == "source" else "culoarea de acoperire"
+        self.status.setText(f"Color Picker: alege {label} direct din imagine")
+
+    def _cancel_color_pick(self):
+        self.color_pick_mode = None
+        self.preview_label.unsetCursor()
+        self.preview_scroll.viewport().unsetCursor()
+        self._hide_color_magnifier()
+        if self.color_picker_dialog is not None:
+            self.color_picker_dialog.set_pick_mode(None)
+
+    def _preview_point_to_source(self, watched, event):
+        """Converteste pozitia mouse-ului din preview in pixelul imaginii sursa."""
+        if self.preview_source_img is None:
+            return None
+        pixmap = self.preview_label.pixmap()
+        if pixmap is None or pixmap.isNull():
+            return None
+        global_pos = watched.mapToGlobal(event.pos())
+        local = self.preview_label.mapFromGlobal(global_pos)
+        left = (self.preview_label.width() - pixmap.width()) // 2
+        top = (self.preview_label.height() - pixmap.height()) // 2
+        x = local.x() - left
+        y = local.y() - top
+        if not (0 <= x < pixmap.width() and 0 <= y < pixmap.height()):
+            return None
+        height, width = self.preview_source_img.shape[:2]
+        source_x = min(width - 1, max(0, int(x * width / pixmap.width())))
+        source_y = min(height - 1, max(0, int(y * height / pixmap.height())))
+        return source_x, source_y, global_pos
+
+    def _color_from_preview_event(self, watched, event) -> Optional[tuple]:
+        mapped = self._preview_point_to_source(watched, event)
+        if mapped is None or self.preview_source_img is None:
+            return None
+        x, y, _ = mapped
+        pixel = self.preview_source_img[y, x]
+        if self.preview_source_img.ndim == 2:
+            value = int(pixel)
+            return value, value, value
+        return int(pixel[0]), int(pixel[1]), int(pixel[2])
+
+    def _ensure_color_magnifier(self):
+        if self.color_magnifier is not None:
+            return self.color_magnifier
+        magnifier = QLabel(self.preview_scroll.viewport())
+        magnifier.setFixedSize(96, 96)
+        magnifier.setAttribute(Qt.WA_TransparentForMouseEvents)
+        magnifier.setStyleSheet("background:transparent;")
+        self.color_magnifier = magnifier
+        return magnifier
+
+    def _show_color_magnifier(self, watched, event):
+        mapped = self._preview_point_to_source(watched, event)
+        if mapped is None or self.preview_source_img is None:
+            self._hide_color_magnifier()
+            if self.color_picker_dialog is not None:
+                self.color_picker_dialog.set_hover_color(None)
+            return
+        x, y, global_pos = mapped
+        img = self.preview_source_img
+        display = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else img[:, :, :3]
+        pad = 8
+        padded = cv2.copyMakeBorder(display, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+        sample = padded[y:y + 2 * pad + 1, x:x + 2 * pad + 1]
+        enlarged = cv2.resize(sample, (88, 88), interpolation=cv2.INTER_NEAREST)
+        image_pixmap = cv_to_qpixmap(enlarged)
+        canvas = QPixmap(96, 96)
+        canvas.fill(Qt.transparent)
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.Antialiasing)
+        circle = QPainterPath()
+        circle.addEllipse(3, 3, 90, 90)
+        painter.setClipPath(circle)
+        painter.drawPixmap(4, 4, image_pixmap)
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor("#f5f5f5"), 2))
+        painter.drawEllipse(3, 3, 90, 90)
+        painter.setPen(QPen(QColor("#263238"), 1))
+        painter.drawRect(43, 43, 10, 10)
+        painter.end()
+
+        magnifier = self._ensure_color_magnifier()
+        magnifier.setPixmap(canvas)
+        viewport = self.preview_scroll.viewport()
+        viewport_pos = viewport.mapFromGlobal(global_pos)
+        mx = max(0, min(viewport.width() - magnifier.width(), viewport_pos.x() + 18))
+        my = max(0, min(viewport.height() - magnifier.height(), viewport_pos.y() + 18))
+        magnifier.move(mx, my)
+        magnifier.show()
+        magnifier.raise_()
+        if self.color_picker_dialog is not None:
+            self.color_picker_dialog.set_hover_color(self._color_from_preview_event(watched, event))
+
+    def _hide_color_magnifier(self):
+        if self.color_magnifier is not None:
+            self.color_magnifier.hide()
+
+    def _pick_color_from_preview(self, bgr: tuple):
+        if self.color_pick_mode == "source":
+            self.color_pick_source_bgr = bgr
+            # O noua sursa necesita o alegere explicita a noii culori tinta.
+            self.color_pick_target_bgr = None
+            self.status.setText(f"Nuanta aleasa: BGR {bgr}. Acum alege culoarea de acoperire.")
+        elif self.color_pick_mode == "target":
+            self._add_pending_color_pick_change(bgr)
+        self._cancel_color_pick()
+        if self.color_picker_dialog is not None:
+            self.color_picker_dialog.set_colors(self.color_pick_source_bgr, self.color_pick_target_bgr)
+
+    def _set_color_pick_target(self, bgr: tuple):
+        if self.color_pick_source_bgr is None:
+            self.status.setText("Alege mai intai nuanta de eliminat din imagine")
+            return
+        self._add_pending_color_pick_change(bgr)
+
+    def _set_color_pick_tolerance(self, tolerance: int):
+        self.color_pick_tolerance = max(0, min(80, int(tolerance)))
+        if self.color_pick_source_bgr is not None:
+            self.status.setText(
+                f"Toleranta pentru nuanta curenta: {self.color_pick_tolerance}. "
+                "Alege culoarea de acoperire."
+            )
+
+    @staticmethod
+    def _copy_color_picker_changes(
+        changes: list[tuple[tuple, tuple, int]],
+    ) -> list[tuple[tuple, tuple, int]]:
+        """Face o copie independenta a unei stari din istoricul Color Picker."""
+        return [(tuple(source), tuple(target), int(tolerance)) for source, target, tolerance in changes]
+
+    def _update_color_picker_dialog(self):
+        if self.color_picker_dialog is not None:
+            self.color_picker_dialog.set_colors(
+                self.color_pick_source_bgr, self.color_pick_target_bgr
+            )
+            self.color_picker_dialog.set_changes(self.color_pick_changes)
+            self.color_picker_dialog.set_tolerance(self.color_pick_tolerance)
+
+    def _remember_color_picker_state(self):
+        self.color_picker_undo_stack.append(
+            self._copy_color_picker_changes(self.color_pick_changes)
+        )
+        # Fiecare stare este foarte mica (doar cateva numere). Pastram tot
+        # istoricul sesiunii, astfel incat si cateva sute de nuante pot fi
+        # anulate una cate una fara sa dispara primele actiuni.
+        self.color_picker_redo_stack.clear()
+
+    def _add_pending_color_pick_change(self, target_bgr: tuple):
+        """Adauga o regula provizorie si o afiseaza imediat in preview."""
+        if self.color_pick_source_bgr is None:
+            self.status.setText("Alege mai intai nuanta de eliminat din imagine")
+            return
+
+        source_bgr = tuple(int(value) for value in self.color_pick_source_bgr)
+        target_bgr = tuple(int(value) for value in target_bgr)
+        tolerance = int(self.color_pick_tolerance)
+        self._remember_color_picker_state()
+
+        # Pentru aceeasi nuanta sursa, ultima alegere a utilizatorului este
+        # cea corecta. Evitam astfel doua reguli contradictorii.
+        self.color_pick_changes = [
+            change for change in self.color_pick_changes if change[0] != source_bgr
+        ]
+        self.color_pick_changes.append((source_bgr, target_bgr, tolerance))
+        self.color_pick_source_bgr = None
+        self.color_pick_target_bgr = None
+        self._cancel_color_pick()
+        self._refresh_color_pick_preview()
+        self._update_color_picker_dialog()
+        self.status.setText(
+            f"Color Picker: nuanta {len(self.color_pick_changes)} a fost pregatita. "
+            "Poti alege urmatoarea nuanta sau apasa 'Aplica'."
+        )
+
+    def _undo_color_picker_change(self):
+        if not self.color_picker_undo_stack:
+            self.status.setText("Color Picker: nu mai exista o schimbare de anulat")
+            return
+        self.color_picker_redo_stack.append(
+            self._copy_color_picker_changes(self.color_pick_changes)
+        )
+        self.color_pick_changes = self.color_picker_undo_stack.pop()
+        self.color_pick_source_bgr = None
+        self.color_pick_target_bgr = None
+        self._cancel_color_pick()
+        self._refresh_color_pick_preview()
+        self._update_color_picker_dialog()
+        self.status.setText(
+            f"Color Picker: ultima schimbare a fost anulata. "
+            f"Au ramas {len(self.color_pick_changes)} nuante pregatite."
+        )
+
+    def _redo_color_picker_change(self):
+        if not self.color_picker_redo_stack:
+            self.status.setText("Color Picker: nu mai exista o schimbare de refacut")
+            return
+        self.color_picker_undo_stack.append(
+            self._copy_color_picker_changes(self.color_pick_changes)
+        )
+        self.color_pick_changes = self.color_picker_redo_stack.pop()
+        self.color_pick_source_bgr = None
+        self.color_pick_target_bgr = None
+        self._cancel_color_pick()
+        self._refresh_color_pick_preview()
+        self._update_color_picker_dialog()
+        self.status.setText(
+            f"Color Picker: schimbarea a fost refacuta. "
+            f"Sunt {len(self.color_pick_changes)} nuante pregatite."
+        )
+
+    def _reset_color_picker_changes(self):
+        """Sterge atat regulile provizorii, cat si cele deja confirmate."""
+        self.color_pick_changes = []
+        self.color_replace_changes = []
+        self.color_pick_source_bgr = None
+        self.color_pick_target_bgr = None
+        self.color_pick_tolerance = 18
+        self.color_picker_undo_stack.clear()
+        self.color_picker_redo_stack.clear()
+        self._cancel_color_pick()
+        self._refresh_committed_color_pick_preview()
+        self._update_color_picker_dialog()
+        self._load_thumbnails(self.thumbs.files())
+        self.status.setText("Color Picker: toate nuantele au fost resetate")
+
+    def _commit_color_pick_correction(self):
+        self.color_replace_changes = self._copy_color_picker_changes(self.color_pick_changes)
+        self._cancel_color_pick()
+        self._refresh_committed_color_pick_preview()
+        if not self.color_replace_changes:
+            self.status.setText("Color Picker: nuantele au fost eliminate")
+            self._load_thumbnails(self.thumbs.files())
+        else:
+            self._apply_color_picker_to_all_previews()
+
+    def _discard_color_pick_changes(self):
+        """Inchiderea ferestrei fara Aplicare anuleaza strict modificarile noi."""
+        self._cancel_color_pick()
+        self.color_pick_source_bgr = None
+        self.color_pick_target_bgr = None
+        self.color_pick_tolerance = 18
+        self.color_pick_changes = self._copy_color_picker_changes(self.color_replace_changes)
+        self.color_picker_undo_stack.clear()
+        self.color_picker_redo_stack.clear()
+        self._refresh_committed_color_pick_preview()
+        self.status.setText("Modificarile neconfirmate din Color Picker au fost anulate")
+
+    def _apply_color_picker_to_all_previews(self):
+        """Actualizeaza vizibil fiecare pagina din lista, cu progres in bara de jos."""
+        files = self.thumbs.files()
+        if not files or not self.color_replace_changes:
+            return
+        old_timer = getattr(self, "_thumb_timer", None)
+        if old_timer is not None:
+            old_timer.stop()
+
+        # Daca se vede originalul, aplicam corectia pe original. Altfel folosim
+        # filtrul activ, exact ca preview-ul si ca salvarile ulterioare.
+        filter_id = self.current_filter_id if not self.view_original else None
+        worker = ColorPickerApplyWorker(
+            files=files,
+            filter_id=filter_id,
+            bg_color=self.bg_color,
+            text_color=self.text_color,
+            blur_filter=self.blur_filter,
+            color_picker_changes=self.color_replace_changes,
+            thumbnail_size=self.thumbs.thumbnail_size,
+        )
+        worker.signals.thumbnail_ready.connect(self._on_color_picker_thumbnail_ready)
+        worker.signals.progress.connect(self._on_color_picker_apply_progress)
+        worker.signals.done.connect(self._on_color_picker_apply_done)
+        worker.signals.error.connect(self._on_color_picker_apply_error)
+        self._color_picker_apply_worker = worker
+        self._set_busy(True)
+        self.progress.setVisible(True)
+        self.progress.setMaximum(len(files))
+        self.progress.setValue(0)
+        self.status.setText(f"Color Picker: aplic corectia la toate cele {len(files)} imagini...")
+        self.thread_pool.start(worker)
+
+    def _on_color_picker_thumbnail_ready(self, thumbnail: np.ndarray, path_text: str):
+        item = self.thumbs.item_for_path(Path(path_text))
+        if item is not None:
+            item.setIcon(QIcon(cv_to_qpixmap(thumbnail)))
+
+    def _on_color_picker_apply_progress(self, index: int, total: int, name: str):
+        self.progress.setMaximum(total)
+        self.progress.setValue(index)
+        self.status.setText(f"Color Picker: [{index}/{total}] {name}")
+
+    def _on_color_picker_apply_done(self, total: int):
+        self._color_picker_apply_worker = None
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.status.setText(
+            f"Color Picker gata: corectia este vizibila pe toate cele {total} imagini."
+        )
+
+    def _on_color_picker_apply_error(self, tb: str):
+        self._color_picker_apply_worker = None
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.status.setText("Eroare la aplicarea Color Picker pe toate imaginile")
+        QMessageBox.critical(self, "Color Picker", tb)
+
+    def _apply_color_pick_correction(self, img: np.ndarray) -> np.ndarray:
+        return replace_similar_colors(img, self.color_replace_changes)
+
+    def _apply_pending_color_pick_correction(self, img: np.ndarray) -> np.ndarray:
+        return replace_similar_colors(img, self.color_pick_changes)
+
+    def _refresh_color_pick_preview(self):
+        if self.current_processed is not None and not self.view_original:
+            self._show_image(self._apply_bg_color(self.current_processed, use_pending_color_pick=True))
+        elif self.current_original is not None:
+            self._show_image(self._apply_pending_color_pick_correction(self.current_original))
+
+    def _refresh_committed_color_pick_preview(self):
+        if self.current_processed is not None and not self.view_original:
+            self._show_image(self._apply_bg_color(self.current_processed))
+        elif self.current_original is not None:
+            self._show_image(self._apply_color_pick_correction(self.current_original))
 
     # ---------- Folder / fisiere ----------
     def choose_folder(self):
@@ -1384,7 +2364,7 @@ class MainWindow(QWidget):
         try:
             img = imread_unicode(f)
             if img is not None:
-                pix = make_thumb_pixmap(img, THUMB_SIZE)
+                pix = make_thumb_pixmap(img, self.thumbs.thumbnail_size)
                 from PyQt5.QtGui import QIcon
                 item = self.thumbs.item_for_path(f)
                 if item is not None:
@@ -1530,12 +2510,15 @@ class MainWindow(QWidget):
         #  - altfel, daca exista un filtru activ, il re-aplicam.
         if self.view_original:
             suffix = " (filtru pastrat)" if self.current_filter_id else ""
-            self._show_image(img, label=f"Original - {path.name}{suffix}")
+            self._show_image(
+                self._apply_color_pick_correction(img),
+                label=f"Original - {path.name}{suffix}",
+            )
             self.btn_save_one.setEnabled(False)
         elif self.current_filter_id is not None:
             self.apply_filter(self.current_filter_id)
         else:
-            self._show_image(img, label=f"Original - {path.name}")
+            self._show_image(self._apply_color_pick_correction(img), label=f"Original - {path.name}")
             self.btn_save_one.setEnabled(False)
 
     def show_original(self):
@@ -1550,7 +2533,10 @@ class MainWindow(QWidget):
         self._set_active_filter_button(self.current_filter_id)
         name = self.current_file.name if self.current_file else ""
         suffix = " (filtru pastrat)" if self.current_filter_id else ""
-        self._show_image(self.current_original, label=f"Original - {name}{suffix}")
+        self._show_image(
+            self._apply_color_pick_correction(self.current_original),
+            label=f"Original - {name}{suffix}",
+        )
         self.btn_save_one.setEnabled(self.current_processed is not None)
 
     def show_more_filters(self):
@@ -1693,10 +2679,23 @@ class MainWindow(QWidget):
         self._render_preview_with_current_zoom()
         self.status.setText(f"Zoom preview: {int(round(self.preview_zoom * 100))}%")
 
-    def _apply_bg_color(self, img: np.ndarray) -> np.ndarray:
-        """Aplica impreuna culorile si filtrul blur selectat."""
+    def _change_thumbnail_zoom(self, factor: float):
+        """Mareste/micsoreaza paginile mici fara sa afecteze preview-ul central."""
+        self.thumbnail_zoom = max(64 / THUMB_SIZE, min(360 / THUMB_SIZE, self.thumbnail_zoom * factor))
+        size = int(round(THUMB_SIZE * self.thumbnail_zoom))
+        if size == self.thumbs.thumbnail_size:
+            return
+        self.thumbs.set_thumbnail_size(size)
+        self._load_thumbnails(self.thumbs.files())
+        self.status.setText(f"Zoom miniaturi: {int(round(self.thumbnail_zoom * 100))}%")
+
+    def _apply_bg_color(self, img: np.ndarray, use_pending_color_pick: bool = False) -> np.ndarray:
+        """Aplica culorile, blurul si corectia Color Picker confirmata/provizorie."""
         colored = _apply_colors_to_array(img, self.bg_color, self.text_color)
-        return _apply_blur_filter(colored, self.blur_filter)
+        blurred = _apply_blur_filter(colored, self.blur_filter)
+        if use_pending_color_pick:
+            return self._apply_pending_color_pick_correction(blurred)
+        return self._apply_color_pick_correction(blurred)
 
     def _on_bg_color_change(self, bgr: tuple):
         """Apelat cand utilizatorul alege o nuanta noua de fundal."""
@@ -1872,8 +2871,11 @@ class MainWindow(QWidget):
             btn.setEnabled(not busy)
         self.btn_original.setEnabled(not busy)
         self.btn_more.setEnabled(not busy)
+        self.btn_color_picker.setEnabled(not busy)
         self.btn_zoom_in.setEnabled(not busy)
         self.btn_zoom_out.setEnabled(not busy)
+        if busy:
+            self._cancel_color_pick()
         self.btn_save_one.setEnabled(not busy and self.current_processed is not None)
         self.btn_save_all.setEnabled(
             not busy
@@ -1906,8 +2908,7 @@ class MainWindow(QWidget):
         out_jpg = out_dir / (self.current_file.stem + ".jpg")
         # Aplicam culoarea de fundal aleasa inainte de salvare
         to_save = self._apply_bg_color(self.current_processed)
-        ok = imwrite_unicode(out_jpg, to_save,
-                             [cv2.IMWRITE_JPEG_QUALITY, jpeg_q])
+        ok = compress_image_for_pdf(out_jpg, to_save, jpeg_q)
         if not ok:
             QMessageBox.critical(self, "Eroare", f"Nu pot salva: {out_jpg}")
             return
@@ -1953,6 +2954,7 @@ class MainWindow(QWidget):
         worker = BatchSaveWorker(
             files, out_dir, self.current_filter_id, self.bg_color, self.text_color,
             self.blur_filter,
+            self.color_replace_changes,
         )
         worker.signals.progress.connect(self._on_batch_progress)
         worker.signals.done.connect(self._on_batch_done)
