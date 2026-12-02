@@ -20,6 +20,7 @@ import tempfile
 import traceback
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 
 import cv2
@@ -59,6 +60,7 @@ THUMB_TEXT_H = 30  # spatiu sub thumb pentru numele fisierului
 PREVIEW_MAX = 1600
 DEFAULT_JPEG_QUALITY = 65  # compresie unica, aplicata inainte de includerea in PDF
 PDF_BATCH_SIZE = 20  # pagini/lot; evita pastrarea intregii carti in memorie
+PDF_LOADING_TEXT = "Se creeaz\u0103 PDF\u2026 a\u0219tepta\u021bi."
 OCR_MODE_LABELS = {
     "auto": "OCR Auto",
     "top": "OCR dupa SUS",
@@ -147,31 +149,40 @@ def build_pdf_in_batches(
     batch_size = max(1, int(batch_size))
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     total_batches = (len(image_paths) + batch_size - 1) // batch_size
-    temp_root = Path(tempfile.mkdtemp(prefix=".pdf_loturi_", dir=str(pdf_path.parent)))
-    final_temporary = temp_root / "Output_final_temporar.pdf"
-    parts: list[Path] = []
-
-    try:
+    # Loturile raman pe discul temporar; doar PDF-ul final este scris in destinatie.
+    with (
+        tempfile.TemporaryDirectory(prefix="bebe-pdf-loturi-") as parts_dir,
+        tempfile.TemporaryDirectory(prefix=".bebe-pdf-", dir=pdf_path.parent) as output_dir,
+    ):
+        final_temporary = Path(output_dir) / pdf_path.name
+        parts: list[Path] = []
         for batch_number, start in enumerate(range(0, len(image_paths), batch_size), 1):
             if progress_callback:
                 progress_callback(f"PDF: lotul {batch_number}/{total_batches}...")
-            part_path = temp_root / f"lot_{batch_number:03d}.pdf"
+            part_path = Path(parts_dir) / f"lot_{batch_number:03d}.pdf"
             batch = image_paths[start : start + batch_size]
-            # Fiecare lot are maximum 20 de JPEG-uri in memorie, iar
-            # outputstream evita un al doilea buffer cu PDF-ul acelui lot.
+            # Loturile intermediare nu au nevoie de linearizare pentru citirea pe web.
             with part_path.open("wb") as stream:
-                img2pdf.convert(*(str(image) for image in batch), outputstream=stream)
+                img2pdf.convert(
+                    *map(str, batch), engine=img2pdf.Engine.internal, outputstream=stream,
+                )
             if not part_path.exists() or part_path.stat().st_size == 0:
                 raise RuntimeError(f"Lotul PDF nu a putut fi creat: {part_path.name}")
             parts.append(part_path)
 
         if len(parts) == 1:
+            if progress_callback:
+                progress_callback("PDF: scriu fisierul final...")
             shutil.copyfile(parts[0], final_temporary)
         else:
-            if progress_callback:
-                progress_callback("PDF: unesc loturile fara recomprimare...")
-            pdftk = None if getattr(sys, "frozen", False) else shutil.which("pdftk")
-            if pdftk:
+            try:
+                import pikepdf
+            except ImportError:
+                pdftk = shutil.which("pdftk")
+                if not pdftk:
+                    raise RuntimeError("Lipseste pikepdf sau PDFtk pentru reunirea loturilor PDF.")
+                if progress_callback:
+                    progress_callback("PDF: unesc loturile fara recomprimare...")
                 command = [pdftk, *(str(part) for part in parts), "cat", "output", str(final_temporary)]
                 startupinfo = None
                 if os.name == "nt":
@@ -188,22 +199,28 @@ def build_pdf_in_batches(
                     detail = (completed.stderr or completed.stdout or "eroare necunoscuta").strip()
                     raise RuntimeError(f"Nu pot uni loturile PDF: {detail}")
             else:
-                # Rezerva portabila pentru instalari fara PDFtk.
-                import pikepdf
+                last_percent = -5
+
+                def report_write_progress(percent: int):
+                    nonlocal last_percent
+                    if progress_callback and (percent >= last_percent + 5 or percent == 100):
+                        last_percent = percent
+                        progress_callback(f"PDF: scriu fisierul final ({percent}%)")
 
                 with pikepdf.Pdf.new() as merged:
-                    for part in parts:
+                    for index, part in enumerate(parts, 1):
+                        if progress_callback:
+                            progress_callback(f"PDF: reunesc lotul {index}/{total_batches}...")
                         with pikepdf.Pdf.open(part) as source_pdf:
                             merged.pages.extend(source_pdf.pages)
-                    merged.save(final_temporary)
+                    with final_temporary.open("wb") as stream:
+                        merged.save(stream, progress=report_write_progress if progress_callback else None)
 
         if not final_temporary.exists() or final_temporary.stat().st_size == 0:
             raise RuntimeError("PDF-ul final temporar este gol.")
         # Inlocuire atomica: un PDF vechi valid nu mai este sters daca apare
         # o eroare in timpul construirii cartii noi.
         os.replace(final_temporary, pdf_path)
-    finally:
-        shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def make_thumb_pixmap(img: np.ndarray, size: int = THUMB_SIZE) -> QPixmap:
@@ -601,12 +618,13 @@ class BatchSaveWorker(QRunnable):
             self.output_dir.mkdir(parents=True, exist_ok=True)
             jpg_paths: list[Path] = []
             pdf_path: Optional[Path] = None
+            pdf_seconds: Optional[float] = None
 
             total = len(self.files)
             for i, f in enumerate(self.files, 1):
-                self.signals.progress.emit(i, total, f.name)
                 img = imread_unicode(f)
                 if img is None:
+                    self.signals.progress.emit(i, total, f"Nu pot citi: {f.name}")
                     continue
                 result = fn(img, f)
                 # Aplicam culoarea de fundal aleasa
@@ -619,18 +637,21 @@ class BatchSaveWorker(QRunnable):
                 if not compress_image_for_pdf(out_jpg, result, jpeg_q):
                     raise RuntimeError(f"Nu pot comprima imaginea: {out_jpg}")
                 jpg_paths.append(out_jpg)
+                self.signals.progress.emit(i, total, f.name)
 
             # PDF generat ÎNTOTDEAUNA (indiferent de filtru), cu poze in ordinea fisierelor
             if HAS_IMG2PDF and jpg_paths:
-                self.signals.progress.emit(total, total, "Construiesc PDF...")
+                pdf_started_at = perf_counter()
+                self.signals.pdf_started.emit()
                 # Sortam alfabetic ca sa garantam ordinea, chiar daca jpg_paths nu mai e in ordine
                 ordered = sorted(jpg_paths, key=lambda p: p.name.lower())
                 pdf_path = self.output_dir / "Output.pdf"
                 build_pdf_in_batches(
                     ordered,
                     pdf_path,
-                    progress_callback=lambda message: self.signals.progress.emit(total, total, message),
+                    progress_callback=self.signals.pdf_progress.emit,
                 )
+                pdf_seconds = perf_counter() - pdf_started_at
 
             log_text = _template_log_text(
                 spec,
@@ -647,7 +668,7 @@ class BatchSaveWorker(QRunnable):
             )
             (self.output_dir / "template_folosit.log").write_text(log_text, encoding="utf-8")
 
-            self.signals.done.emit(str(self.output_dir))
+            self.signals.done.emit(str(self.output_dir), pdf_seconds)
         except Exception:
             self.signals.error.emit(traceback.format_exc())
 
@@ -737,7 +758,9 @@ class ColorPickerApplyWorker(QRunnable):
 
 class BatchSignals(QObject):
     progress = pyqtSignal(int, int, str)
-    done = pyqtSignal(str)
+    pdf_started = pyqtSignal()
+    pdf_progress = pyqtSignal(str)
+    done = pyqtSignal(str, object)  # (folder, durata PDF sau None)
     error = pyqtSignal(str)
 
 
@@ -1608,31 +1631,17 @@ class MainWindow(QWidget):
         self.preview_label.installEventFilter(self)
         center_l.addWidget(self.preview_scroll, 0, 0)
 
-        self.filter_loader = QFrame(center)
-        self.filter_loader.setObjectName("filterLoader")
-        self.filter_loader.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.filter_loader.setStyleSheet(
-            "QFrame#filterLoader { background:#242424; border:1px solid #5a5a5a; border-radius:6px; }"
-        )
-        loader_l = QVBoxLayout(self.filter_loader)
-        loader_l.setContentsMargins(18, 12, 18, 14)
-        loader_l.setSpacing(8)
-        loader_label = QLabel("Se aplic\u0103 filtrul\u2026")
-        loader_label.setAlignment(Qt.AlignCenter)
-        loader_label.setStyleSheet("background:transparent; color:#f5f5f5; font-weight:bold;")
-        loader_l.addWidget(loader_label)
-        pulse = QProgressBar()
-        pulse.setRange(0, 0)
-        pulse.setTextVisible(False)
-        pulse.setAccessibleName(loader_label.text())
-        pulse.setFixedSize(144, 8)
-        pulse.setStyleSheet(
-            "QProgressBar { background:#424242; border:0; border-radius:4px; }"
-            "QProgressBar::chunk { background:#ed8229; border-radius:4px; width:32px; }"
-        )
-        loader_l.addWidget(pulse)
-        center_l.addWidget(self.filter_loader, 0, 0, Qt.AlignCenter)
-        self.filter_loader.hide()
+        self.filter_loader = self._make_preview_loader("Se aplic\u0103 filtrul\u2026")
+        self.pdf_loader = self._make_preview_loader(PDF_LOADING_TEXT)
+        self.pdf_loader_detail = QLabel()
+        self.pdf_loader_detail.setAlignment(Qt.AlignCenter)
+        self.pdf_loader_detail.setStyleSheet("background:transparent; color:#ccc;")
+        self.pdf_loader_detail.setWordWrap(True)
+        self.pdf_loader_detail.setFixedSize(220, 32)
+        self.pdf_loader.layout().addWidget(self.pdf_loader_detail)
+        for loader in (self.filter_loader, self.pdf_loader):
+            center_l.addWidget(loader, 0, 0, Qt.AlignCenter)
+            loader.hide()
 
         # ----- RIGHT panel (filter buttons, scrollable) -----
         right = QWidget()
@@ -1838,6 +1847,33 @@ class MainWindow(QWidget):
         root.addWidget(bottom_w)
 
         self.setStyleSheet("QWidget { background:#2b2b2b; color:#ddd; }")
+
+    @staticmethod
+    def _make_preview_loader(message: str) -> QFrame:
+        loader = QFrame()
+        loader.setObjectName("previewLoader")
+        loader.setAttribute(Qt.WA_TransparentForMouseEvents)
+        loader.setStyleSheet(
+            "QFrame#previewLoader { background:#242424; border:1px solid #5a5a5a; border-radius:6px; }"
+        )
+        layout = QVBoxLayout(loader)
+        layout.setContentsMargins(18, 12, 18, 14)
+        layout.setSpacing(8)
+        label = QLabel(message)
+        label.setAlignment(Qt.AlignCenter)
+        label.setStyleSheet("background:transparent; color:#f5f5f5; font-weight:bold;")
+        layout.addWidget(label)
+        pulse = QProgressBar()
+        pulse.setRange(0, 0)
+        pulse.setTextVisible(False)
+        pulse.setAccessibleName(message)
+        pulse.setFixedSize(144, 8)
+        pulse.setStyleSheet(
+            "QProgressBar { background:#424242; border:0; border-radius:4px; }"
+            "QProgressBar::chunk { background:#ed8229; border-radius:4px; width:32px; }"
+        )
+        layout.addWidget(pulse, 0, Qt.AlignHCenter)
+        return loader
 
     @staticmethod
     def _btn_style(active: bool) -> str:
@@ -3177,11 +3213,15 @@ class MainWindow(QWidget):
             self.color_replace_changes,
         )
         worker.signals.progress.connect(self._on_batch_progress)
+        worker.signals.pdf_started.connect(self._on_batch_pdf_started)
+        worker.signals.pdf_progress.connect(self._on_batch_pdf_progress)
         worker.signals.done.connect(self._on_batch_done)
         worker.signals.error.connect(self._on_batch_error)
         self._set_busy(True)
         self.progress.setVisible(True)
+        self.progress.setMaximum(len(files))
         self.progress.setValue(0)
+        self.status.setText("Salvez imaginile...")
         self.thread_pool.start(worker)
 
     def save_all_ocr(self, files: list[Path]):
@@ -3216,11 +3256,27 @@ class MainWindow(QWidget):
         self.progress.setValue(i)
         self.status.setText(f"[{i}/{total}] {name}")
 
-    def _on_batch_done(self, out_dir: str):
+    def _on_batch_pdf_started(self):
+        self.progress.hide()
+        self.pdf_loader_detail.setText("")
+        self.pdf_loader.show()
+        self.pdf_loader.raise_()
+        self.status.setText(PDF_LOADING_TEXT)
+
+    def _on_batch_pdf_progress(self, message: str):
+        self.pdf_loader_detail.setText(message)
+        self.status.setText(message)
+
+    def _on_batch_done(self, out_dir: str, pdf_seconds: Optional[float]):
+        self.pdf_loader.hide()
         self._set_busy(False)
         self.progress.setVisible(False)
         self.status.setText(f"Gata! Salvat in: {out_dir}")
-        QMessageBox.information(self, "Gata", f"Toate imaginile au fost salvate in:\n{out_dir}")
+        message = f"Toate imaginile au fost salvate in:\n{out_dir}"
+        if pdf_seconds is not None:
+            elapsed = f"{pdf_seconds:.2f}".replace(".", ",")
+            message += f"\n\nTimp creare Output.pdf (dup\u0103 ultima imagine): {elapsed} s"
+        QMessageBox.information(self, "Gata", message)
 
     def _on_batch_ocr_done(self, out_dir: str, combined_path: str, saved_count: int):
         self._set_busy(False)
@@ -3234,6 +3290,7 @@ class MainWindow(QWidget):
         )
 
     def _on_batch_error(self, tb: str):
+        self.pdf_loader.hide()
         self._set_busy(False)
         self.progress.setVisible(False)
         self.status.setText("Eroare la batch save")
