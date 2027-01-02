@@ -56,3 +56,14 @@ Fisierul `config.json` retine ultimul folder folosit.
 ## Cerinte
 - Python 3.10+
 - `pip install PyQt5 opencv-python numpy pillow img2pdf tqdm`
+
+Filtrele Native folosesc scikit-image. Pentru o instalare existenta cu NumPy
+2.2.6, configureaza un mediu dedicat din PowerShell:
+
+```powershell
+$envPath = Join-Path $env:LOCALAPPDATA 'BebeTextFilter\venv'
+python -m venv --system-site-packages $envPath
+& "$envPath\Scripts\python.exe" -m pip install "scikit-image==0.25.2" "Pillow==11.3.0" "lazy-loader==0.4"
+```
+
+`start.bat` si scurtatura folosesc automat acest mediu daca exista.

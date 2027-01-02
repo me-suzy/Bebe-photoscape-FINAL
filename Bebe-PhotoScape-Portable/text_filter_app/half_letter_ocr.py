@@ -259,11 +259,13 @@ def imwrite_unicode(path: Path, img: np.ndarray) -> bool:
 
 
 def _tesseract_install() -> Optional[tuple[Path, Path, str]]:
+    app_dir = Path(__file__).resolve().parent
     candidates = [
+        app_dir / "tesseract" / "tesseract.exe",
         Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
         Path(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"),
     ]
-    local_tessdata = Path(__file__).resolve().parent / "tessdata"
+    local_tessdata = app_dir / "tessdata"
     for exe in candidates:
         if not exe.is_file():
             continue
@@ -382,6 +384,7 @@ def _run_tesseract_page_ocr(img_bgr: np.ndarray, timeout: float = 20.0) -> str:
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 timeout=timeout,
                 check=False,
             )

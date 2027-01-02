@@ -20,18 +20,21 @@ import tempfile
 import traceback
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 
 import cv2
 import numpy as np
 from PyQt5.QtCore import (
-    QDir, QEvent, QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, pyqtSignal, pyqtSlot,
+    QDir, QEvent, QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal,
+    pyqtSlot,
 )
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QAction, QAbstractItemView, QApplication, QFileDialog, QFileSystemModel,
+    QAction, QAbstractButton, QAbstractItemView, QApplication, QFileDialog, QFileSystemModel,
     QFrame, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
-    QComboBox, QMenu, QMessageBox, QDialog, QGridLayout, QProgressBar, QPushButton,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QGridLayout, QLineEdit,
+    QMenu, QMessageBox, QProgressBar, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QSplitter, QStyle, QToolButton, QTreeView,
     QVBoxLayout, QWidget,
 )
@@ -47,7 +50,8 @@ from processors import FILTERS, PHOTOSCAPE_FILTER_IDS
 from half_letter_ocr import recognize_file, recognize_image_text
 
 APP_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = APP_DIR / "config.json"
+INSTALL_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
+CONFIG_PATH = INSTALL_DIR / "config.json"
 APP_ICON_PATH = APP_DIR / "Bebe Text Filter.ico"
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 THUMB_SIZE = 120
@@ -56,6 +60,7 @@ THUMB_TEXT_H = 30  # spatiu sub thumb pentru numele fisierului
 PREVIEW_MAX = 1600
 DEFAULT_JPEG_QUALITY = 65  # compresie unica, aplicata inainte de includerea in PDF
 PDF_BATCH_SIZE = 20  # pagini/lot; evita pastrarea intregii carti in memorie
+PDF_LOADING_TEXT = "Se creeaz\u0103 PDF\u2026 a\u0219tepta\u021bi."
 OCR_MODE_LABELS = {
     "auto": "OCR Auto",
     "top": "OCR dupa SUS",
@@ -144,31 +149,40 @@ def build_pdf_in_batches(
     batch_size = max(1, int(batch_size))
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     total_batches = (len(image_paths) + batch_size - 1) // batch_size
-    temp_root = Path(tempfile.mkdtemp(prefix=".pdf_loturi_", dir=str(pdf_path.parent)))
-    final_temporary = temp_root / "Output_final_temporar.pdf"
-    parts: list[Path] = []
-
-    try:
+    # Loturile raman pe discul temporar; doar PDF-ul final este scris in destinatie.
+    with (
+        tempfile.TemporaryDirectory(prefix="bebe-pdf-loturi-") as parts_dir,
+        tempfile.TemporaryDirectory(prefix=".bebe-pdf-", dir=pdf_path.parent) as output_dir,
+    ):
+        final_temporary = Path(output_dir) / pdf_path.name
+        parts: list[Path] = []
         for batch_number, start in enumerate(range(0, len(image_paths), batch_size), 1):
             if progress_callback:
                 progress_callback(f"PDF: lotul {batch_number}/{total_batches}...")
-            part_path = temp_root / f"lot_{batch_number:03d}.pdf"
+            part_path = Path(parts_dir) / f"lot_{batch_number:03d}.pdf"
             batch = image_paths[start : start + batch_size]
-            # Fiecare lot are maximum 20 de JPEG-uri in memorie, iar
-            # outputstream evita un al doilea buffer cu PDF-ul acelui lot.
+            # Loturile intermediare nu au nevoie de linearizare pentru citirea pe web.
             with part_path.open("wb") as stream:
-                img2pdf.convert(*(str(image) for image in batch), outputstream=stream)
+                img2pdf.convert(
+                    *map(str, batch), engine=img2pdf.Engine.internal, outputstream=stream,
+                )
             if not part_path.exists() or part_path.stat().st_size == 0:
                 raise RuntimeError(f"Lotul PDF nu a putut fi creat: {part_path.name}")
             parts.append(part_path)
 
         if len(parts) == 1:
+            if progress_callback:
+                progress_callback("PDF: scriu fisierul final...")
             shutil.copyfile(parts[0], final_temporary)
         else:
-            if progress_callback:
-                progress_callback("PDF: unesc loturile fara recomprimare...")
-            pdftk = shutil.which("pdftk")
-            if pdftk:
+            try:
+                import pikepdf
+            except ImportError:
+                pdftk = shutil.which("pdftk")
+                if not pdftk:
+                    raise RuntimeError("Lipseste pikepdf sau PDFtk pentru reunirea loturilor PDF.")
+                if progress_callback:
+                    progress_callback("PDF: unesc loturile fara recomprimare...")
                 command = [pdftk, *(str(part) for part in parts), "cat", "output", str(final_temporary)]
                 startupinfo = None
                 if os.name == "nt":
@@ -185,22 +199,28 @@ def build_pdf_in_batches(
                     detail = (completed.stderr or completed.stdout or "eroare necunoscuta").strip()
                     raise RuntimeError(f"Nu pot uni loturile PDF: {detail}")
             else:
-                # Rezerva portabila pentru instalari fara PDFtk.
-                import pikepdf
+                last_percent = -5
+
+                def report_write_progress(percent: int):
+                    nonlocal last_percent
+                    if progress_callback and (percent >= last_percent + 5 or percent == 100):
+                        last_percent = percent
+                        progress_callback(f"PDF: scriu fisierul final ({percent}%)")
 
                 with pikepdf.Pdf.new() as merged:
-                    for part in parts:
+                    for index, part in enumerate(parts, 1):
+                        if progress_callback:
+                            progress_callback(f"PDF: reunesc lotul {index}/{total_batches}...")
                         with pikepdf.Pdf.open(part) as source_pdf:
                             merged.pages.extend(source_pdf.pages)
-                    merged.save(final_temporary)
+                    with final_temporary.open("wb") as stream:
+                        merged.save(stream, progress=report_write_progress if progress_callback else None)
 
         if not final_temporary.exists() or final_temporary.stat().st_size == 0:
             raise RuntimeError("PDF-ul final temporar este gol.")
         # Inlocuire atomica: un PDF vechi valid nu mai este sters daca apare
         # o eroare in timpul construirii cartii noi.
         os.replace(final_temporary, pdf_path)
-    finally:
-        shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def make_thumb_pixmap(img: np.ndarray, size: int = THUMB_SIZE) -> QPixmap:
@@ -257,16 +277,22 @@ def cv_to_qpixmap(
 # Worker pentru procesare in background
 # ============================================================
 class WorkerSignals(QObject):
-    finished = pyqtSignal(object, str)  # (rezultat numpy, filter_id)
+    finished = pyqtSignal(object, object, str)  # (rezultat brut, preview colorat, filter_id)
     error = pyqtSignal(str)
 
 
 class ProcessWorker(QRunnable):
-    def __init__(self, img: np.ndarray, filepath: Path, filter_id: str):
+    def __init__(self, img: np.ndarray, filepath: Path, filter_id: str,
+                 bg_color: tuple, text_color: tuple, blur_filter: str,
+                 color_changes: list[tuple[tuple, tuple, int]]):
         super().__init__()
         self.img = img
         self.filepath = filepath
         self.filter_id = filter_id
+        self.bg_color = bg_color
+        self.text_color = text_color
+        self.blur_filter = blur_filter
+        self.color_changes = color_changes.copy()
         self.signals = WorkerSignals()
 
     @pyqtSlot()
@@ -275,7 +301,10 @@ class ProcessWorker(QRunnable):
         try:
             fn = FILTERS[self.filter_id]["fn"]
             result = fn(self.img, self.filepath)
-            self.signals.finished.emit(result, self.filter_id)
+            preview = _prepare_filter_preview(
+                result, self.bg_color, self.text_color, self.blur_filter, self.color_changes,
+            )
+            self.signals.finished.emit(result, preview, self.filter_id)
         except Exception:
             if temporary is not None and temporary.exists():
                 try:
@@ -431,6 +460,13 @@ def _apply_blur_filter(img: np.ndarray, blur_id: str = "none") -> np.ndarray:
     return img
 
 
+def _prepare_filter_preview(img: np.ndarray, bg_color: tuple, text_color: tuple,
+                            blur_filter: str, changes: list[tuple[tuple, tuple, int]]) -> np.ndarray:
+    colored = _apply_colors_to_array(img, bg_color, text_color)
+    blurred = _apply_blur_filter(colored, blur_filter)
+    return replace_similar_colors(blurred, changes)
+
+
 def _template_log_text(
     spec: dict,
     filter_id: str,
@@ -582,12 +618,13 @@ class BatchSaveWorker(QRunnable):
             self.output_dir.mkdir(parents=True, exist_ok=True)
             jpg_paths: list[Path] = []
             pdf_path: Optional[Path] = None
+            pdf_seconds: Optional[float] = None
 
             total = len(self.files)
             for i, f in enumerate(self.files, 1):
-                self.signals.progress.emit(i, total, f.name)
                 img = imread_unicode(f)
                 if img is None:
+                    self.signals.progress.emit(i, total, f"Nu pot citi: {f.name}")
                     continue
                 result = fn(img, f)
                 # Aplicam culoarea de fundal aleasa
@@ -600,18 +637,21 @@ class BatchSaveWorker(QRunnable):
                 if not compress_image_for_pdf(out_jpg, result, jpeg_q):
                     raise RuntimeError(f"Nu pot comprima imaginea: {out_jpg}")
                 jpg_paths.append(out_jpg)
+                self.signals.progress.emit(i, total, f.name)
 
             # PDF generat ÎNTOTDEAUNA (indiferent de filtru), cu poze in ordinea fisierelor
             if HAS_IMG2PDF and jpg_paths:
-                self.signals.progress.emit(total, total, "Construiesc PDF...")
+                pdf_started_at = perf_counter()
+                self.signals.pdf_started.emit()
                 # Sortam alfabetic ca sa garantam ordinea, chiar daca jpg_paths nu mai e in ordine
                 ordered = sorted(jpg_paths, key=lambda p: p.name.lower())
                 pdf_path = self.output_dir / "Output.pdf"
                 build_pdf_in_batches(
                     ordered,
                     pdf_path,
-                    progress_callback=lambda message: self.signals.progress.emit(total, total, message),
+                    progress_callback=self.signals.pdf_progress.emit,
                 )
+                pdf_seconds = perf_counter() - pdf_started_at
 
             log_text = _template_log_text(
                 spec,
@@ -628,7 +668,7 @@ class BatchSaveWorker(QRunnable):
             )
             (self.output_dir / "template_folosit.log").write_text(log_text, encoding="utf-8")
 
-            self.signals.done.emit(str(self.output_dir))
+            self.signals.done.emit(str(self.output_dir), pdf_seconds)
         except Exception:
             self.signals.error.emit(traceback.format_exc())
 
@@ -718,7 +758,9 @@ class ColorPickerApplyWorker(QRunnable):
 
 class BatchSignals(QObject):
     progress = pyqtSignal(int, int, str)
-    done = pyqtSignal(str)
+    pdf_started = pyqtSignal()
+    pdf_progress = pyqtSignal(str)
+    done = pyqtSignal(str, object)  # (folder, durata PDF sau None)
     error = pyqtSignal(str)
 
 
@@ -1465,6 +1507,20 @@ class MainWindow(QWidget):
         folder_lbl.setStyleSheet("color:#aaa;")
         self.folder_label = QLabel("Niciun folder selectat")
         self.folder_label.setStyleSheet("color:#ddd; font-weight:bold;")
+        self.folder_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.btn_settings = QPushButton("Set\u0103ri")
+        self.btn_settings.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
+        self.btn_about = QPushButton("About")
+        self.btn_about.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxInformation))
+        for button in (self.btn_settings, self.btn_about):
+            button.setMinimumHeight(36)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(
+                "QPushButton { background:#3a3a3a; color:#eee; border:1px solid #555;"
+                " border-radius:5px; padding:4px 12px; }"
+                "QPushButton:hover { background:#4a4a4a; }"
+                "QPushButton:disabled { background:#333; color:#888; }"
+            )
         self.btn_choose = QPushButton("  Alege folder cu imagini")
         self.btn_choose.setIcon(self.style().standardIcon(QStyle.SP_DirOpenIcon))
         self.btn_choose.setIconSize(QSize(20, 20))
@@ -1511,6 +1567,8 @@ class MainWindow(QWidget):
         )
         top.addWidget(folder_lbl)
         top.addWidget(self.folder_label, 1)
+        top.addWidget(self.btn_about)
+        top.addWidget(self.btn_settings)
         top.addWidget(self.btn_refresh)
         top.addWidget(self.btn_color_picker)
         top.addWidget(self.btn_choose)
@@ -1556,7 +1614,7 @@ class MainWindow(QWidget):
 
         # ----- CENTER panel (preview) -----
         center = QWidget()
-        center_l = QVBoxLayout(center)
+        center_l = QGridLayout(center)
         center_l.setContentsMargins(0, 0, 0, 0)
         self.preview_scroll = QScrollArea()
         self.preview_scroll.setWidgetResizable(True)
@@ -1571,7 +1629,19 @@ class MainWindow(QWidget):
         self.preview_scroll.installEventFilter(self)
         self.preview_scroll.viewport().installEventFilter(self)
         self.preview_label.installEventFilter(self)
-        center_l.addWidget(self.preview_scroll)
+        center_l.addWidget(self.preview_scroll, 0, 0)
+
+        self.filter_loader = self._make_preview_loader("Se aplic\u0103 filtrul\u2026")
+        self.pdf_loader = self._make_preview_loader(PDF_LOADING_TEXT)
+        self.pdf_loader_detail = QLabel()
+        self.pdf_loader_detail.setAlignment(Qt.AlignCenter)
+        self.pdf_loader_detail.setStyleSheet("background:transparent; color:#ccc;")
+        self.pdf_loader_detail.setWordWrap(True)
+        self.pdf_loader_detail.setFixedSize(220, 32)
+        self.pdf_loader.layout().addWidget(self.pdf_loader_detail)
+        for loader in (self.filter_loader, self.pdf_loader):
+            center_l.addWidget(loader, 0, 0, Qt.AlignCenter)
+            loader.hide()
 
         # ----- RIGHT panel (filter buttons, scrollable) -----
         right = QWidget()
@@ -1722,6 +1792,13 @@ class MainWindow(QWidget):
         right_inner.setStyleSheet("background:#2b2b2b; color:#ddd;")
         right_scroll.setWidget(right_inner)
         right_outer_l.addWidget(right_scroll, 1)
+        self.right_scroll = right_scroll
+        # Butoanele de aici se apasa cu mouse-ul, nu au nevoie de focus de tastatura.
+        # Fara asta, cand _set_busy() le dezactiveaza, Qt muta focus-ul pe urmatorul
+        # widget activ (jos, in panou) si QScrollArea deruleaza automat pana la el -
+        # de aceea dupa fiecare click lista 'fugea' in jos.
+        for b in right_inner.findChildren(QAbstractButton):
+            b.setFocusPolicy(Qt.NoFocus)
         right.setFixedWidth(220)
 
         splitter.addWidget(left)
@@ -1770,6 +1847,33 @@ class MainWindow(QWidget):
         root.addWidget(bottom_w)
 
         self.setStyleSheet("QWidget { background:#2b2b2b; color:#ddd; }")
+
+    @staticmethod
+    def _make_preview_loader(message: str) -> QFrame:
+        loader = QFrame()
+        loader.setObjectName("previewLoader")
+        loader.setAttribute(Qt.WA_TransparentForMouseEvents)
+        loader.setStyleSheet(
+            "QFrame#previewLoader { background:#242424; border:1px solid #5a5a5a; border-radius:6px; }"
+        )
+        layout = QVBoxLayout(loader)
+        layout.setContentsMargins(18, 12, 18, 14)
+        layout.setSpacing(8)
+        label = QLabel(message)
+        label.setAlignment(Qt.AlignCenter)
+        label.setStyleSheet("background:transparent; color:#f5f5f5; font-weight:bold;")
+        layout.addWidget(label)
+        pulse = QProgressBar()
+        pulse.setRange(0, 0)
+        pulse.setTextVisible(False)
+        pulse.setAccessibleName(message)
+        pulse.setFixedSize(144, 8)
+        pulse.setStyleSheet(
+            "QProgressBar { background:#424242; border:0; border-radius:4px; }"
+            "QProgressBar::chunk { background:#ed8229; border-radius:4px; width:32px; }"
+        )
+        layout.addWidget(pulse, 0, Qt.AlignHCenter)
+        return loader
 
     @staticmethod
     def _btn_style(active: bool) -> str:
@@ -1850,6 +1954,8 @@ class MainWindow(QWidget):
     def _wire(self):
         self.btn_choose.clicked.connect(self.choose_folder)
         self.btn_refresh.clicked.connect(self.refresh_folder)
+        self.btn_settings.clicked.connect(self.show_settings)
+        self.btn_about.clicked.connect(self.show_about)
         self.thumbs.currentItemChanged.connect(self._on_thumb_change)
         self.thumbs.itemSelectionChanged.connect(self._update_rotate_selected_control)
         self.thumbs.itemsDeleted.connect(self._on_thumbs_deleted)
@@ -2299,6 +2405,123 @@ class MainWindow(QWidget):
             self._show_image(self._apply_color_pick_correction(self.current_original))
 
     # ---------- Folder / fisiere ----------
+    def show_about(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("About")
+        layout = QVBoxLayout(dialog)
+        icon = QLabel()
+        icon.setPixmap(self.windowIcon().pixmap(48, 48))
+        layout.addWidget(icon, 0, Qt.AlignHCenter)
+        title = QLabel("Bebe Text Filter")
+        title.setStyleSheet("font-weight:bold; font-size:16px;")
+        layout.addWidget(title, 0, Qt.AlignHCenter)
+        credit = QLabel("Free Source - Program f\u0103cut de Fantanaru Neculai Ioan")
+        layout.addWidget(credit, 0, Qt.AlignHCenter)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec_()
+
+    def show_settings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Set\u0103ri")
+        dialog.setMinimumWidth(580)
+        layout = QGridLayout(dialog)
+        layout.setColumnStretch(1, 1)
+
+        source = QLineEdit(str(self.current_folder or self.cfg.get("last_folder") or ""))
+        output = QLineEdit()
+        custom_output = self.cfg.get("custom_output_folder", "")
+        use_default = QCheckBox("Salveaz\u0103 automat \u00een subfolderul Output")
+        use_default.setChecked(self.cfg.get("use_default_output", True))
+
+        def display_output():
+            automatic = use_default.isChecked()
+            path = str(Path(source.text()) / "Output") if automatic else custom_output
+            output.setText(path)
+            output.setToolTip(path)
+            choose_output.setEnabled(not automatic)
+
+        def pick_source():
+            folder = QFileDialog.getExistingDirectory(dialog, "Folder surs\u0103", source.text())
+            if folder:
+                source.setText(folder)
+                source.setToolTip(folder)
+                display_output()
+
+        def pick_output():
+            nonlocal custom_output
+            start = custom_output or source.text()
+            folder = QFileDialog.getExistingDirectory(dialog, "Folder de salvare", start)
+            if folder:
+                custom_output = folder
+                display_output()
+
+        def save_settings():
+            source_path = Path(source.text())
+            if not source.text() or not source_path.is_dir():
+                QMessageBox.warning(dialog, "Set\u0103ri", "Alege un folder surs\u0103 valid.")
+                return
+            automatic = use_default.isChecked()
+            output_path = Path(output.text())
+            if not automatic and (not custom_output or not output_path.is_dir()):
+                QMessageBox.warning(dialog, "Set\u0103ri", "Alege un folder de salvare valid.")
+                return
+            if source_path.resolve() == output_path.resolve():
+                QMessageBox.warning(dialog, "Set\u0103ri", "Alege un folder de salvare diferit de folderul surs\u0103.")
+                return
+            if source_path != self.current_folder and not self.set_folder(source_path):
+                return
+            self.cfg["use_default_output"] = automatic
+            self.cfg["custom_output_folder"] = custom_output
+            save_config(self.cfg)
+            dialog.accept()
+
+        choose_source = QPushButton("Alege...")
+        choose_output = QPushButton("Alege...")
+        for field in (source, output):
+            field.setReadOnly(True)
+        source.setToolTip(source.text())
+        choose_source.clicked.connect(pick_source)
+        choose_output.clicked.connect(pick_output)
+        use_default.toggled.connect(display_output)
+        layout.addWidget(QLabel("Folder surs\u0103"), 0, 0)
+        layout.addWidget(source, 0, 1)
+        layout.addWidget(choose_source, 0, 2)
+        layout.addWidget(use_default, 1, 0, 1, 3)
+        layout.addWidget(QLabel("Folder de salvare"), 2, 0)
+        layout.addWidget(output, 2, 1)
+        layout.addWidget(choose_output, 2, 2)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("Salveaz\u0103")
+        buttons.button(QDialogButtonBox.Cancel).setText("Anuleaz\u0103")
+        buttons.accepted.connect(save_settings)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons, 3, 0, 1, 3)
+        display_output()
+        dialog.exec_()
+
+    def _output_folder_for_save(self) -> Optional[Path]:
+        if self.current_folder is None:
+            return None
+        if self.cfg.get("use_default_output", True):
+            folder = self.current_folder / "Output"
+        else:
+            custom_output = self.cfg.get("custom_output_folder")
+            if not custom_output:
+                QMessageBox.warning(self, "Folder de salvare", "Alege folderul de salvare din Set\u0103ri.")
+                return None
+            folder = Path(custom_output)
+        try:
+            if folder.resolve() == self.current_folder.resolve():
+                QMessageBox.warning(self, "Folder de salvare", "Alege un folder diferit de folderul surs\u0103.")
+                return None
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            QMessageBox.warning(self, "Folder de salvare", f"Nu pot accesa folderul:\n{folder}\n\n{error}")
+            return None
+        return folder
+
     def choose_folder(self):
         start = str(self.current_folder) if self.current_folder else str(Path.home())
         folder = QFileDialog.getExistingDirectory(self, "Alege folderul cu imagini", start)
@@ -2320,23 +2543,33 @@ class MainWindow(QWidget):
         if current_item is not None:
             selected_path = Path(current_item.data(Qt.UserRole))
 
-        self.set_folder(folder)
+        if not self.set_folder(folder):
+            return
         if selected_path is not None:
             restored = self.thumbs.item_for_path(selected_path)
             if restored is not None:
                 self.thumbs.setCurrentItem(restored)
         self.status.setText(f"Refresh: {self.thumbs.count()} imagini in folder")
 
-    def set_folder(self, folder: Path):
+    def set_folder(self, folder: Path) -> bool:
+        try:
+            files = sorted(
+                (f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in EXTENSIONS),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError as error:
+            QMessageBox.warning(self, "Folder surs\u0103", f"Nu pot citi folderul:\n{folder}\n\n{error}")
+            return False
+
         self.current_folder = folder
         self.folder_label.setText(str(folder))
+        self.folder_label.setToolTip(str(folder))
         self.cfg["last_folder"] = str(folder)
         save_config(self.cfg)
 
-        files = sorted(
-            (f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in EXTENSIONS),
-            key=lambda p: p.name.lower(),
-        )
+        self._clear_preview_after_empty_list()
+        if files:
+            self.preview_label.setText("Selecteaza o imagine")
         self.thumbs.populate(files)
         self.status.setText(f"{len(files)} imagini in folder")
         self.btn_save_all.setEnabled(
@@ -2345,6 +2578,7 @@ class MainWindow(QWidget):
 
         # Lazy-load thumbnails (in batch mic, fara sa blocheze UI-ul)
         self._load_thumbnails(files)
+        return True
 
     def _load_thumbnails(self, files: list[Path]):
         from PyQt5.QtCore import QTimer
@@ -2691,11 +2925,8 @@ class MainWindow(QWidget):
 
     def _apply_bg_color(self, img: np.ndarray, use_pending_color_pick: bool = False) -> np.ndarray:
         """Aplica culorile, blurul si corectia Color Picker confirmata/provizorie."""
-        colored = _apply_colors_to_array(img, self.bg_color, self.text_color)
-        blurred = _apply_blur_filter(colored, self.blur_filter)
-        if use_pending_color_pick:
-            return self._apply_pending_color_pick_correction(blurred)
-        return self._apply_color_pick_correction(blurred)
+        changes = self.color_pick_changes if use_pending_color_pick else self.color_replace_changes
+        return _prepare_filter_preview(img, self.bg_color, self.text_color, self.blur_filter, changes)
 
     def _on_bg_color_change(self, bgr: tuple):
         """Apelat cand utilizatorul alege o nuanta noua de fundal."""
@@ -2787,9 +3018,8 @@ class MainWindow(QWidget):
         confidence = float(getattr(result, "confidence", 0.0) or 0.0)
         saved_text, filtered_text, text, hidden_lines = _ocr_text_blocks(result)
         debug_path = None
-        if self.current_folder is not None and self.current_file is not None:
-            out_dir = self.current_folder / "Output"
-            out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = self._output_folder_for_save() if self.current_file is not None else None
+        if out_dir is not None:
             out_txt = out_dir / f"{self.current_file.stem}.ocr-{OCR_MODE_SUFFIXES.get(mode, mode)}.txt"
             out_txt.write_text(saved_text, encoding="utf-8")
             if getattr(result, "debug_image", None) is not None:
@@ -2837,6 +3067,8 @@ class MainWindow(QWidget):
 
     # ---------- Aplicare filtru ----------
     def apply_filter(self, filter_id: str):
+        if self._is_busy:
+            return
         if self.current_original is None:
             self.status.setText("Selecteaza intai o imagine")
             btn = self.filter_buttons.get(filter_id)
@@ -2854,16 +3086,30 @@ class MainWindow(QWidget):
         self.right_info.setText(spec["desc"])
         self.status.setText(f"Procesez cu '{spec['label']}'... astept...")
         self._set_busy(True)
+        self._set_filter_loader(True)
 
-        worker = ProcessWorker(self.current_original, self.current_file, filter_id)
+        worker = ProcessWorker(
+            self.current_original, self.current_file, filter_id,
+            self.bg_color, self.text_color, self.blur_filter, self.color_replace_changes,
+        )
         worker.signals.finished.connect(self._on_filter_done)
         worker.signals.error.connect(self._on_filter_error)
         self.thread_pool.start(worker)
 
+    def _set_filter_loader(self, visible: bool):
+        self.filter_loader.setVisible(visible)
+        if visible:
+            self.filter_loader.raise_()
+        for picker in (self.bg_picker, self.text_picker, self.blur_picker):
+            picker.setEnabled(not visible)
+
     def _set_busy(self, busy: bool):
         self._is_busy = busy
+        scroll = getattr(self, "right_scroll", None)
+        keep = scroll.verticalScrollBar().value() if scroll is not None else None
         self.btn_choose.setEnabled(not busy)
         self.btn_refresh.setEnabled(not busy)
+        self.btn_settings.setEnabled(not busy)
         self.thumbs.setEnabled(not busy)
         for btn in self.filter_buttons.values():
             btn.setEnabled(not busy)
@@ -2883,16 +3129,23 @@ class MainWindow(QWidget):
             and (self.current_filter_id is not None or self.current_ocr_mode is not None)
         )
         self._update_rotate_selected_control()
+        if keep is not None:
+            scroll.verticalScrollBar().setValue(keep)
+            QTimer.singleShot(0, lambda: scroll.verticalScrollBar().setValue(keep))
 
-    def _on_filter_done(self, result, filter_id: str):
+    def _on_filter_done(self, result, preview, filter_id: str):
+        try:
+            spec = FILTERS[filter_id]
+            self._show_image(preview, label=f"Preview '{spec['label']}' - {self.current_file.name}")
+        except Exception:
+            self._on_filter_error(traceback.format_exc())
+            return
         self.current_processed = result  # original processed (white bg)
-        spec = FILTERS[filter_id]
-        # Aplicam culoarea de fundal aleasa de utilizator inainte de afisare
-        display = self._apply_bg_color(result)
-        self._show_image(display, label=f"Preview '{spec['label']}' - {self.current_file.name}")
+        self._set_filter_loader(False)
         self._set_busy(False)
 
     def _on_filter_error(self, tb: str):
+        self._set_filter_loader(False)
         self._set_busy(False)
         self.status.setText("Eroare la procesare")
         QMessageBox.critical(self, "Eroare la procesare", tb)
@@ -2902,8 +3155,9 @@ class MainWindow(QWidget):
         if self.current_processed is None or self.current_file is None:
             return
         spec = FILTERS[self.current_filter_id]
-        out_dir = self.current_folder / "Output"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = self._output_folder_for_save()
+        if out_dir is None:
+            return
         jpeg_q = DEFAULT_JPEG_QUALITY
         out_jpg = out_dir / (self.current_file.stem + ".jpg")
         # Aplicam culoarea de fundal aleasa inainte de salvare
@@ -2938,11 +3192,14 @@ class MainWindow(QWidget):
             return
         if self.current_filter_id is None:
             return
+        out_dir = self._output_folder_for_save()
+        if out_dir is None:
+            return
         spec = FILTERS[self.current_filter_id]
         jpeg_q = DEFAULT_JPEG_QUALITY
         msg = (
             f"Vei procesa si salva {len(files)} imagini cu filtrul '{spec['label']}'.\n\n"
-            f"Iesire: {self.current_folder / 'Output'}\n"
+            f"Iesire: {out_dir}\n"
             f"Format: JPG (calitate {jpeg_q}, compresie moderata)\n"
             f"PDF combinat: Output.pdf (in ordinea din lista din stanga)\n"
         )
@@ -2950,24 +3207,29 @@ class MainWindow(QWidget):
         if QMessageBox.question(self, "Confirma salvare", msg) != QMessageBox.Yes:
             return
 
-        out_dir = self.current_folder / "Output"
         worker = BatchSaveWorker(
             files, out_dir, self.current_filter_id, self.bg_color, self.text_color,
             self.blur_filter,
             self.color_replace_changes,
         )
         worker.signals.progress.connect(self._on_batch_progress)
+        worker.signals.pdf_started.connect(self._on_batch_pdf_started)
+        worker.signals.pdf_progress.connect(self._on_batch_pdf_progress)
         worker.signals.done.connect(self._on_batch_done)
         worker.signals.error.connect(self._on_batch_error)
         self._set_busy(True)
         self.progress.setVisible(True)
+        self.progress.setMaximum(len(files))
         self.progress.setValue(0)
+        self.status.setText("Salvez imaginile...")
         self.thread_pool.start(worker)
 
     def save_all_ocr(self, files: list[Path]):
         mode = self.current_ocr_mode or "auto"
         label = OCR_MODE_LABELS.get(mode, mode)
-        out_dir = self.current_folder / "Output"
+        out_dir = self._output_folder_for_save()
+        if out_dir is None:
+            return
         msg = (
             f"Vei rula {label} pe {len(files)} imagini.\n\n"
             f"Iesire: {out_dir}\n"
@@ -2994,11 +3256,27 @@ class MainWindow(QWidget):
         self.progress.setValue(i)
         self.status.setText(f"[{i}/{total}] {name}")
 
-    def _on_batch_done(self, out_dir: str):
+    def _on_batch_pdf_started(self):
+        self.progress.hide()
+        self.pdf_loader_detail.setText("")
+        self.pdf_loader.show()
+        self.pdf_loader.raise_()
+        self.status.setText(PDF_LOADING_TEXT)
+
+    def _on_batch_pdf_progress(self, message: str):
+        self.pdf_loader_detail.setText(message)
+        self.status.setText(message)
+
+    def _on_batch_done(self, out_dir: str, pdf_seconds: Optional[float]):
+        self.pdf_loader.hide()
         self._set_busy(False)
         self.progress.setVisible(False)
         self.status.setText(f"Gata! Salvat in: {out_dir}")
-        QMessageBox.information(self, "Gata", f"Toate imaginile au fost salvate in:\n{out_dir}")
+        message = f"Toate imaginile au fost salvate in:\n{out_dir}"
+        if pdf_seconds is not None:
+            elapsed = f"{pdf_seconds:.2f}".replace(".", ",")
+            message += f"\n\nTimp creare Output.pdf (dup\u0103 ultima imagine): {elapsed} s"
+        QMessageBox.information(self, "Gata", message)
 
     def _on_batch_ocr_done(self, out_dir: str, combined_path: str, saved_count: int):
         self._set_busy(False)
@@ -3012,6 +3290,7 @@ class MainWindow(QWidget):
         )
 
     def _on_batch_error(self, tb: str):
+        self.pdf_loader.hide()
         self._set_busy(False)
         self.progress.setVisible(False)
         self.status.setText("Eroare la batch save")
@@ -3027,6 +3306,13 @@ def main():
     app.setFont(font)
     w = MainWindow()
     w.show()
+    if getattr(sys, "frozen", False):
+        try:
+            import pyi_splash
+        except ImportError:
+            pass
+        else:
+            QTimer.singleShot(0, pyi_splash.close)
     sys.exit(app.exec_())
 
 

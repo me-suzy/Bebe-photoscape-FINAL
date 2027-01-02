@@ -1403,6 +1403,33 @@ def proc_nou_v10(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray
     return result
 
 
+_ROSU_MODULES: dict = {}
+
+
+def _load_rosu_module(nume: str):
+    """Incarca o singura data 'Rosu Bold.py' / 'Rosu Normal.py'."""
+    if nume not in _ROSU_MODULES:
+        script_path = ORIGINAL_SCRIPTS_DIR / f"{nume}.py"
+        spec = importlib.util.spec_from_file_location(
+            "_" + nume.lower().replace(" ", "_") + "_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul {nume}: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _ROSU_MODULES[nume] = module
+    return _ROSU_MODULES[nume]
+
+
+def proc_rosu_bold(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Scoate fundalul rosu de sub text, cu litere ingrosate."""
+    return _load_rosu_module("Rosu Bold").process(to_bgr(img), filepath)
+
+
+def proc_rosu_normal(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Scoate fundalul rosu de sub text, cu litere de grosime normala."""
+    return _load_rosu_module("Rosu Normal").process(to_bgr(img), filepath)
+
+
 def _load_nou_v11_module():
     """Incarca o singura data V11, inclusiv variantele Native RL."""
     global _NOU_V11_MODULE
@@ -1563,6 +1590,28 @@ FILTERS = {
         "fn": proc_red_lines_only,
         "make_pdf": False,
         "jpeg_quality": 92,
+        "group": "Shadows & Linii",
+    },
+    "rosu_bold": {
+        "label": "Rosu Bold",
+        "desc": "Scoate fundalul rosu (si roz, caramiziu, portocaliu)\n"
+                "de sub text. Litere putin mai groase.",
+        "fn": proc_rosu_bold,
+        "source_path": str(ORIGINAL_SCRIPTS_DIR / "Rosu Bold.py"),
+        "source_name": "Rosu Bold",
+        "make_pdf": False,
+        "jpeg_quality": 95,
+        "group": "Shadows & Linii",
+    },
+    "rosu_normal": {
+        "label": "Rosu Normal",
+        "desc": "Scoate fundalul rosu (si roz, caramiziu, portocaliu)\n"
+                "de sub text. Litere de grosime normala.",
+        "fn": proc_rosu_normal,
+        "source_path": str(ORIGINAL_SCRIPTS_DIR / "Rosu Normal.py"),
+        "source_name": "Rosu Normal",
+        "make_pdf": False,
+        "jpeg_quality": 95,
         "group": "Shadows & Linii",
     },
     "bold_sharp": {

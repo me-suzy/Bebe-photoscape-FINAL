@@ -10,7 +10,8 @@ icon = app_dir / "Bebe Text Filter.ico"
 datas = [(str(icon), "."), (str(app_dir / "tessdata" / "ron.traineddata"), "tessdata")]
 
 for name in ("Nou V2", "Nou V5", "Nou V6", "Nou V7", "Nou V8",
-             "Nou V9", "Nou V10", "Nou V11", "Umbra_variants"):
+             "Nou V9", "Nou V10", "Nou V11", "Umbra_variants",
+             "Rosu Bold", "Rosu Normal"):
     datas.append((str(scripts_dir / f"{name}.py"), "original_scripts"))
 
 for script in sorted((scripts_dir / "Photoscape").glob("*.py")):

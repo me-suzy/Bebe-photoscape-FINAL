@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import Optional
@@ -19,6 +20,11 @@ from typing import Optional
 import cv2
 import numpy as np
 from PIL import Image
+
+ORIGINAL_SCRIPTS_DIR = (
+    Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    / "original_scripts"
+)
 
 
 # ============================================================
@@ -810,38 +816,65 @@ def proc_nou_v2(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
     gray = to_gray(img)
 
     # === 1. SAUVOLA ===
-    # Cast la float32 pentru a evita overflow pe gray**2 (uint8 max 255 -> 65025 > 255)
-    g = gray.astype(np.float32)
+    # Pe o pagină mare, varianta inițială ținea simultan în memorie 6-7 tablouri
+    # float32 cât pagina întreagă. O singură copie poate avea peste 47 MiB, iar
+    # filtrul ajungea să se oprească cu MemoryError. Calculăm aceleași formule în
+    # benzi de 384 rânduri. Marginea de 12 pixeli face ca fiecare pixel din
+    # interiorul benzii să vadă exact aceeași fereastră 25x25 ca înainte.
     window_size = 25
     k = 0.2
     R = 128.0
+    stripe_height = 384
+    radius = window_size // 2
+    height = gray.shape[0]
+    mask = np.empty_like(gray)
 
-    mean = cv2.blur(g, (window_size, window_size))
-    sq_mean = cv2.blur(g * g, (window_size, window_size))
-    # Clamp inainte de sqrt (imprecizia numerica poate da var < 0)
-    var = np.maximum(sq_mean - mean * mean, 0)
-    std = np.sqrt(var)
+    for top in range(0, height, stripe_height):
+        bottom = min(height, top + stripe_height)
+        read_top = max(0, top - radius)
+        read_bottom = min(height, bottom + radius)
+        band = gray[read_top:read_bottom]
 
-    threshold_sauvola = mean * (1 + k * (std / R - 1))
-    # Text negru (0) unde gray < threshold, alb (255) altfel
-    mask = np.where(g < threshold_sauvola, 0, 255).astype(np.uint8)
+        # E[x] si E[x^2], ambele float32 fara a crea gray**2 la dimensiunea
+        # intregii pagini. Refolosim sq_mean ca varianta, apoi ca abatere standard.
+        mean = cv2.boxFilter(band, cv2.CV_32F, (window_size, window_size), normalize=True)
+        sq_mean = cv2.sqrBoxFilter(band, cv2.CV_32F, (window_size, window_size), normalize=True)
+        sq_mean -= mean * mean
+        np.maximum(sq_mean, 0, out=sq_mean)
+        np.sqrt(sq_mean, out=sq_mean)
+
+        # T = mean * (1 - k + k * std / R), in-place pentru a nu aloca un
+        # al treilea tablou float32 pentru prag.
+        sq_mean *= (k / R)
+        sq_mean += (1.0 - k)
+        np.multiply(mean, sq_mean, out=mean)
+
+        band_mask = np.full(band.shape, 255, dtype=np.uint8)
+        band_mask[band < mean] = 0
+        crop_top = top - read_top
+        mask[top:bottom] = band_mask[crop_top:crop_top + (bottom - top)]
 
     # === 2. Median 3x3 - kill salt-and-pepper ===
     clean_mask = cv2.medianBlur(mask, 3)
+    del mask
 
     # === 3. Connected component analysis - sterge pete mici (< 10 px) ===
     # Inversam (text alb pe fundal negru) ca sa lucram pe componente de text
-    inv = 255 - clean_mask
+    inv = cv2.bitwise_not(clean_mask)
     num, labels, stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
     keep = np.zeros(num, dtype=np.uint8)
     keep[1:] = (stats[1:, cv2.CC_STAT_AREA] >= 10).astype(np.uint8)
-    inv_clean = keep[labels].astype(np.uint8) * 255
-    clean_mask = 255 - inv_clean
+    # Refoloşim bufferul clean_mask, în loc să construim încă 2-3 imagini de
+    # dimensiunea paginii cât timp labels (int32) este încă în memorie.
+    np.take(keep, labels, out=clean_mask)
+    clean_mask *= np.uint8(255)
+    cv2.bitwise_not(clean_mask, clean_mask)
+    del inv, labels, stats, keep
 
     # === 4. Erode 2x2 - ingroasa textul negru ===
     # (in mask: text=0 negru, bg=255 alb. erode pe alb = scade alb -> creste negru)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
-    final_text = cv2.erode(clean_mask, kernel, iterations=1)
+    final_text = cv2.erode(clean_mask, kernel, dst=clean_mask, iterations=1)
 
     # === 5. Forteaza alb pur ===
     final_text[final_text > 200] = 255
@@ -1255,7 +1288,7 @@ def proc_nou_v5(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
     """V2 curat + completari V5 limitate la vecinatatea textului confirmat."""
     global _NOU_V5_MODULE
     if _NOU_V5_MODULE is None:
-        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V5.py"
+        script_path = ORIGINAL_SCRIPTS_DIR / "Nou V5.py"
         spec = importlib.util.spec_from_file_location("_nou_v5_filter", script_path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Nu pot incarca filtrul Nou V.5: {script_path}")
@@ -1284,7 +1317,7 @@ def proc_nou_v6(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
     """V5 garantat integral + deconvolutie si supersampling V6 la 1.8x."""
     global _NOU_V6_MODULE
     if _NOU_V6_MODULE is None:
-        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V6.py"
+        script_path = ORIGINAL_SCRIPTS_DIR / "Nou V6.py"
         spec = importlib.util.spec_from_file_location("_nou_v6_filter", script_path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Nu pot incarca filtrul Nou V.6: {script_path}")
@@ -1310,7 +1343,7 @@ def proc_nou_v7(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
     """V6 complet + eliminarea contextuala a prafului dintre randuri."""
     global _NOU_V7_MODULE
     if _NOU_V7_MODULE is None:
-        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V7.py"
+        script_path = ORIGINAL_SCRIPTS_DIR / "Nou V7.py"
         spec = importlib.util.spec_from_file_location("_nou_v7_filter", script_path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Nu pot incarca filtrul Nou V.7: {script_path}")
@@ -1324,7 +1357,7 @@ def proc_nou_v8(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
     """Restaurare independenta la 3x pentru fotografii cu text foarte mic."""
     global _NOU_V8_MODULE
     if _NOU_V8_MODULE is None:
-        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V8.py"
+        script_path = ORIGINAL_SCRIPTS_DIR / "Nou V8.py"
         spec = importlib.util.spec_from_file_location("_nou_v8_filter", script_path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Nu pot incarca filtrul Nou V.8: {script_path}")
@@ -1338,7 +1371,7 @@ def proc_nou_v9(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
     """Fotografie de carte -> pagini separate, indreptate, decupate si marite 3x."""
     global _NOU_V9_MODULE
     if _NOU_V9_MODULE is None:
-        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V9.py"
+        script_path = ORIGINAL_SCRIPTS_DIR / "Nou V9.py"
         spec = importlib.util.spec_from_file_location("_nou_v9_filter", script_path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Nu pot incarca filtrul Nou V.9: {script_path}")
@@ -1353,7 +1386,7 @@ def proc_nou_v10(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray
     """Restaurare statistica 3x pentru fotografii de carte cu text fin."""
     global _NOU_V10_MODULE
     if _NOU_V10_MODULE is None:
-        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V10.py"
+        script_path = ORIGINAL_SCRIPTS_DIR / "Nou V10.py"
         spec = importlib.util.spec_from_file_location("_nou_v10_filter", script_path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Nu pot incarca filtrul Nou V.10: {script_path}")
@@ -1370,11 +1403,38 @@ def proc_nou_v10(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray
     return result
 
 
+_ROSU_MODULES: dict = {}
+
+
+def _load_rosu_module(nume: str):
+    """Incarca o singura data 'Rosu Bold.py' / 'Rosu Normal.py'."""
+    if nume not in _ROSU_MODULES:
+        script_path = ORIGINAL_SCRIPTS_DIR / f"{nume}.py"
+        spec = importlib.util.spec_from_file_location(
+            "_" + nume.lower().replace(" ", "_") + "_filter", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Nu pot incarca filtrul {nume}: {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _ROSU_MODULES[nume] = module
+    return _ROSU_MODULES[nume]
+
+
+def proc_rosu_bold(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Scoate fundalul rosu de sub text, cu litere ingrosate."""
+    return _load_rosu_module("Rosu Bold").process(to_bgr(img), filepath)
+
+
+def proc_rosu_normal(img: np.ndarray, filepath: Optional[Path] = None) -> np.ndarray:
+    """Scoate fundalul rosu de sub text, cu litere de grosime normala."""
+    return _load_rosu_module("Rosu Normal").process(to_bgr(img), filepath)
+
+
 def _load_nou_v11_module():
     """Incarca o singura data V11, inclusiv variantele Native RL."""
     global _NOU_V11_MODULE
     if _NOU_V11_MODULE is None:
-        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V11.py"
+        script_path = ORIGINAL_SCRIPTS_DIR / "Nou V11.py"
         spec = importlib.util.spec_from_file_location("_nou_v11_filter", script_path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Nu pot incarca filtrul Nou V.11: {script_path}")
@@ -1400,7 +1460,7 @@ def _load_umbra_variants_module():
     """Incarca motorul comun pentru Umbra_A ... Umbra_I."""
     global _UMBRA_VARIANTS_MODULE
     if _UMBRA_VARIANTS_MODULE is None:
-        script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Umbra_variants.py"
+        script_path = ORIGINAL_SCRIPTS_DIR / "Umbra_variants.py"
         spec = importlib.util.spec_from_file_location("_umbra_variants_filter", script_path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Nu pot incarca variantele Umbra: {script_path}")
@@ -1429,7 +1489,7 @@ def _umbra_variant_filter_specs() -> dict:
         "H": "Elimina morfologic umbrele subtiri.",
         "I": "Foloseste optional a doua scanare similara din acelasi folder.",
     }
-    scripts_dir = Path(__file__).resolve().parent.parent / "original_scripts"
+    scripts_dir = ORIGINAL_SCRIPTS_DIR
     return {
         f"umbra_{variant.lower()}": {
             "label": f"Umbra_{variant}",
@@ -1532,6 +1592,28 @@ FILTERS = {
         "jpeg_quality": 92,
         "group": "Shadows & Linii",
     },
+    "rosu_bold": {
+        "label": "Rosu Bold",
+        "desc": "Scoate fundalul rosu (si roz, caramiziu, portocaliu)\n"
+                "de sub text. Litere putin mai groase.",
+        "fn": proc_rosu_bold,
+        "source_path": str(ORIGINAL_SCRIPTS_DIR / "Rosu Bold.py"),
+        "source_name": "Rosu Bold",
+        "make_pdf": False,
+        "jpeg_quality": 95,
+        "group": "Shadows & Linii",
+    },
+    "rosu_normal": {
+        "label": "Rosu Normal",
+        "desc": "Scoate fundalul rosu (si roz, caramiziu, portocaliu)\n"
+                "de sub text. Litere de grosime normala.",
+        "fn": proc_rosu_normal,
+        "source_path": str(ORIGINAL_SCRIPTS_DIR / "Rosu Normal.py"),
+        "source_name": "Rosu Normal",
+        "make_pdf": False,
+        "jpeg_quality": 95,
+        "group": "Shadows & Linii",
+    },
     "bold_sharp": {
         "label": "Bold + Sharp",
         "desc": "Linii color (multi) + setari PhotoScape +\nsharpening + ingrosare text. Pastreaza culoarea.",
@@ -1579,7 +1661,7 @@ FILTERS = {
         "make_pdf": False,
         "jpeg_quality": 95,
         "group": "Shadows & Linii",
-        "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V8.py"),
+        "source_path": str(ORIGINAL_SCRIPTS_DIR / "Nou V8.py"),
         "source_name": "Nou V8",
     },
     "nou_v9": {
@@ -1592,7 +1674,7 @@ FILTERS = {
         "make_pdf": False,
         "jpeg_quality": 95,
         "group": "Shadows & Linii",
-        "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V9.py"),
+        "source_path": str(ORIGINAL_SCRIPTS_DIR / "Nou V9.py"),
         "source_name": "Nou V9",
     },
     "nou_v10": {
@@ -1604,7 +1686,7 @@ FILTERS = {
         "make_pdf": False,
         "jpeg_quality": 95,
         "group": "Shadows & Linii",
-        "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V10.py"),
+        "source_path": str(ORIGINAL_SCRIPTS_DIR / "Nou V10.py"),
         "source_name": "Nou V10",
     },
     "nou_v11": {
@@ -1616,7 +1698,7 @@ FILTERS = {
         "make_pdf": False,
         "jpeg_quality": 95,
         "group": "Shadows & Linii",
-        "source_path": str(Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V11.py"),
+        "source_path": str(ORIGINAL_SCRIPTS_DIR / "Nou V11.py"),
         "source_name": "Nou V11",
     },
     "fundal_negru": {
@@ -1645,7 +1727,7 @@ FILTERS = {
 # ============================================================
 # Template-uri PhotoScape externe
 # ============================================================
-PHOTOSCAPE_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "original_scripts" / "Photoscape"
+PHOTOSCAPE_SCRIPTS_DIR = ORIGINAL_SCRIPTS_DIR / "Photoscape"
 PHOTOSCAPE_FILTER_IDS: list[str] = []
 _PHOTOSCAPE_MODULE_CACHE = {}
 _PHOTOSCAPE_MODULE_LOCK = threading.Lock()
@@ -1708,7 +1790,7 @@ def _register_photoscape_filters() -> None:
 # ============================================================
 # Template-uri Linie din original_scripts/new
 # ============================================================
-LINE_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "original_scripts" / "new"
+LINE_SCRIPTS_DIR = ORIGINAL_SCRIPTS_DIR / "new"
 LINE_SCRIPT_FILES = [
     "OCR convert to text API ClaudeAI 3.py",
     "OCR convert to text API ClaudeAI 2.py",
@@ -1869,11 +1951,11 @@ def _make_line_processor(idx: int):
 
 
 def _register_line_filters() -> None:
-    if not LINE_SCRIPTS_DIR.is_dir():
-        return
+    frozen = getattr(sys, "frozen", False)
     for idx, script_name in enumerate(LINE_SCRIPT_FILES, 1):
         script_path = LINE_SCRIPTS_DIR / script_name
-        if not script_path.is_file():
+        # These filters run the local implementations above.
+        if not frozen and not script_path.is_file():
             continue
         fid = f"linie_model_{idx:02d}"
         PHOTOSCAPE_FILTER_IDS.append(fid)
@@ -1889,7 +1971,7 @@ def _register_line_filters() -> None:
             "jpeg_quality": 90,
             "group": "Linii",
             "is_photoscape": True,
-            "source_path": str(script_path),
+            "source_path": str(script_path) if not frozen else "",
             "source_name": script_path.stem,
         }
 
@@ -1910,7 +1992,7 @@ def _make_native_rl_processor(variant: str):
 
 def _register_native_rl_filters() -> None:
     """Le adauga dupa Linie 9 in fereastra Template-uri suplimentare."""
-    script_path = Path(__file__).resolve().parent.parent / "original_scripts" / "Nou V11.py"
+    script_path = ORIGINAL_SCRIPTS_DIR / "Nou V11.py"
     for filter_id, label, variant, description in NATIVE_RL_VARIANTS:
         PHOTOSCAPE_FILTER_IDS.append(filter_id)
         FILTERS[filter_id] = {
